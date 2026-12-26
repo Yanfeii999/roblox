@@ -1,0 +1,418 @@
+// Tanka license prototype: Cloudflare Worker + D1.
+// Secrets (wrangler secret put):
+//   LINKVERTISE_TOKEN          - Linkvertise anti-bypassing token
+//   ED25519_PRIVATE_KEY_PKCS8_B64
+//   ADMIN_TOKEN                - for /admin/* (manual mint + revoke)
+// Vars (wrangler.toml): ED25519_PUBLIC_KEY_B64, LICENSE_TTL_SECONDS, CLAIM_TTL_SECONDS
+
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
+}
+
+function html(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy":
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    },
+  });
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+export function bytesToHex(bytes) {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function base64UrlEncode(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function base64UrlDecode(str) {
+  const b64 = str.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+function base64Decode(str) {
+  const bin = atob(str.trim());
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+export async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(text));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+export function normalizeKey(key) {
+  return String(key ?? "").trim().toLowerCase();
+}
+
+export function isValidKeyFormat(key) {
+  return /^tanka_[a-f0-9]{32}$/.test(normalizeKey(key));
+}
+
+export function generateKey() {
+  // 128-bit random key. Format alone means nothing; the key must exist in D1.
+  return "tanka_" + bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+}
+
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function intVar(env, name, fallback) {
+  const n = Number.parseInt(env[name] ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+// --- Ed25519 token signing -------------------------------------------------
+
+let cachedPrivateKey = null;
+let cachedPrivateKeySource = null;
+let cachedPublicKey = null;
+let cachedPublicKeySource = null;
+
+async function privateKey(env) {
+  if (!env.ED25519_PRIVATE_KEY_PKCS8_B64) throw new Error("missing ED25519_PRIVATE_KEY_PKCS8_B64 secret");
+  if (cachedPrivateKey && cachedPrivateKeySource === env.ED25519_PRIVATE_KEY_PKCS8_B64) return cachedPrivateKey;
+  cachedPrivateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    base64Decode(env.ED25519_PRIVATE_KEY_PKCS8_B64),
+    { name: "Ed25519" },
+    false,
+    ["sign"],
+  );
+  cachedPrivateKeySource = env.ED25519_PRIVATE_KEY_PKCS8_B64;
+  return cachedPrivateKey;
+}
+
+async function publicKey(env) {
+  if (!env.ED25519_PUBLIC_KEY_B64) throw new Error("missing ED25519_PUBLIC_KEY_B64 var");
+  if (cachedPublicKey && cachedPublicKeySource === env.ED25519_PUBLIC_KEY_B64) return cachedPublicKey;
+  cachedPublicKey = await crypto.subtle.importKey(
+    "raw",
+    base64Decode(env.ED25519_PUBLIC_KEY_B64),
+    { name: "Ed25519" },
+    false,
+    ["verify"],
+  );
+  cachedPublicKeySource = env.ED25519_PUBLIC_KEY_B64;
+  return cachedPublicKey;
+}
+
+export async function signToken(env, claims) {
+  const payload = base64UrlEncode(enc.encode(JSON.stringify(claims)));
+  const sig = await crypto.subtle.sign("Ed25519", await privateKey(env), enc.encode(payload));
+  return `${payload}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+export async function verifyToken(env, token) {
+  const parts = String(token ?? "").split(".");
+  if (parts.length !== 2) return null;
+  try {
+    const ok = await crypto.subtle.verify(
+      "Ed25519",
+      await publicKey(env),
+      base64UrlDecode(parts[1]),
+      enc.encode(parts[0]),
+    );
+    if (!ok) return null;
+    return JSON.parse(dec.decode(base64UrlDecode(parts[0])));
+  } catch {
+    return null;
+  }
+}
+
+// --- Rate limiting (fixed window in D1) ------------------------------------
+
+async function rateLimit(env, request, bucketName, limit, windowSeconds) {
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const bucket = `${bucketName}:${(await sha256Hex(ip)).slice(0, 32)}`;
+  const windowStart = Math.floor(nowSeconds() / windowSeconds) * windowSeconds;
+  const row = await env.DB.prepare(
+    `INSERT INTO rate_limits (bucket, window_start, count) VALUES (?1, ?2, 1)
+     ON CONFLICT(bucket, window_start) DO UPDATE SET count = count + 1
+     RETURNING count`,
+  )
+    .bind(bucket, windowStart)
+    .first();
+  return row && row.count <= limit;
+}
+
+// --- Key issuing ------------------------------------------------------------
+
+async function mintKey(env, source) {
+  const key = generateKey();
+  const keyHash = await sha256Hex(key);
+  const licenseId = crypto.randomUUID();
+  const now = nowSeconds();
+  const claimExpiresAt = now + intVar(env, "CLAIM_TTL_SECONDS", 600);
+  await env.DB.prepare(
+    `INSERT INTO license_keys
+       (key_hash, license_id, source, created_at, claim_expires_at)
+     VALUES (?1, ?2, ?3, ?4, ?5)`,
+  )
+    .bind(keyHash, licenseId, source, now, claimExpiresAt)
+    .run();
+  return { key, licenseId, claimExpiresAt };
+}
+
+async function verifyLinkvertiseHash(env, hash) {
+  if (!env.LINKVERTISE_TOKEN) throw new Error("missing LINKVERTISE_TOKEN secret");
+  const url =
+    "https://publisher.linkvertise.com/api/v1/anti_bypassing" +
+    `?token=${encodeURIComponent(env.LINKVERTISE_TOKEN)}&hash=${encodeURIComponent(hash)}`;
+  const res = await fetch(url, { method: "POST" });
+  const text = (await res.text()).trim();
+  return text === "TRUE";
+}
+
+function claimPage(key, claimExpiresAt) {
+  const minutes = Math.max(1, Math.round((claimExpiresAt - nowSeconds()) / 60));
+  return `<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tanka - Key của bạn</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}
+.card{background:#1c1c22;padding:28px;border-radius:16px;max-width:520px;width:92%}
+code{display:block;background:#000;padding:16px;border-radius:10px;font-size:18px;word-break:break-all;text-align:center}
+button{width:100%;padding:13px;margin-top:14px;border:0;border-radius:10px;background:#6c5ce7;color:#fff;font-size:16px;cursor:pointer}
+p{color:#bbb;line-height:1.5}
+</style></head><body><div class="card">
+<h2>Key Tanka của bạn</h2>
+<code id="key">${key}</code>
+<button onclick="navigator.clipboard.writeText(document.getElementById('key').textContent);this.textContent='Đã sao chép'">Sao chép key</button>
+<p>Key chỉ dùng được <b>một lần</b> và phải kích hoạt trong khoảng <b>${minutes} phút</b>.
+Sau khi kích hoạt, key có hạn 12 giờ trên máy đã kích hoạt. Đừng chia sẻ key này.</p>
+</div></body></html>`;
+}
+
+function messagePage(title, message, status = 400) {
+  return html(
+    `<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}
+.card{background:#1c1c22;padding:28px;border-radius:16px;max-width:520px;width:92%}p{color:#bbb;line-height:1.5}</style>
+</head><body><div class="card"><h2>${title}</h2><p>${message}</p></div></body></html>`,
+    status,
+  );
+}
+
+// --- Request helpers ---------------------------------------------------------
+
+async function readJson(request) {
+  const text = await request.text();
+  if (text.length > 8192) throw new Error("body too large");
+  return JSON.parse(text || "{}");
+}
+
+async function isAdmin(request, env) {
+  if (!env.ADMIN_TOKEN) return false;
+  const given = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+  // Compare hashes to avoid leaking length / timing of the real token.
+  const [a, b] = await Promise.all([sha256Hex(given), sha256Hex(env.ADMIN_TOKEN)]);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// --- Handlers ----------------------------------------------------------------
+
+async function handleClaim(request, env) {
+  if (!(await rateLimit(env, request, "claim", 30, 3600))) {
+    return messagePage("Quá nhiều yêu cầu", "Vui lòng thử lại sau ít phút.", 429);
+  }
+  const hash = new URL(request.url).searchParams.get("hash") ?? "";
+  if (!/^[a-f0-9]{64}$/i.test(hash)) {
+    return messagePage(
+      "Chưa xác minh được",
+      "Hãy mở trang này thông qua link Get Key trong Tanka và hoàn thành các bước của Linkvertise.",
+    );
+  }
+  let ok = false;
+  try {
+    ok = await verifyLinkvertiseHash(env, hash);
+  } catch {
+    return messagePage("Lỗi xác minh", "Không liên lạc được với Linkvertise. Hãy lấy link mới và thử lại.", 502);
+  }
+  if (!ok) {
+    return messagePage(
+      "Link không hợp lệ hoặc đã hết hạn",
+      "Hash xác minh chỉ dùng được một lần trong thời gian rất ngắn. Hãy bấm Get Key trong Tanka để lấy link mới.",
+    );
+  }
+  const { key, claimExpiresAt } = await mintKey(env, "linkvertise");
+  return html(claimPage(key, claimExpiresAt));
+}
+
+async function handleActivate(request, env) {
+  if (!(await rateLimit(env, request, "activate", 30, 600))) {
+    return json({ ok: false, error: "rate_limited" }, 429);
+  }
+  let body;
+  try {
+    body = await readJson(request);
+  } catch {
+    return json({ ok: false, error: "bad_json" }, 400);
+  }
+  const key = normalizeKey(body.key);
+  const machineHash = String(body.machine_hash ?? "").toLowerCase();
+  if (!isValidKeyFormat(key) || !/^[a-f0-9]{64}$/.test(machineHash)) {
+    return json({ ok: false, error: "invalid_key" }, 400);
+  }
+
+  const keyHash = await sha256Hex(key);
+  const now = nowSeconds();
+  const expiresAt = now + intVar(env, "LICENSE_TTL_SECONDS", 43200);
+
+  // Atomic one-time activation: only the first machine wins.
+  const updated = await env.DB.prepare(
+    `UPDATE license_keys
+        SET activated_at = ?1, machine_hash = ?2, license_expires_at = ?3
+      WHERE key_hash = ?4
+        AND activated_at IS NULL
+        AND revoked = 0
+        AND claim_expires_at > ?1`,
+  )
+    .bind(now, machineHash, expiresAt, keyHash)
+    .run();
+
+  let row;
+  if (updated.meta.changes === 1) {
+    row = await env.DB.prepare(
+      "SELECT license_id, license_expires_at FROM license_keys WHERE key_hash = ?1",
+    )
+      .bind(keyHash)
+      .first();
+  } else {
+    // Idempotent retry: same key + same machine + still valid -> reissue token
+    // with the ORIGINAL expiry (does not extend the license).
+    row = await env.DB.prepare(
+      `SELECT license_id, license_expires_at FROM license_keys
+        WHERE key_hash = ?1 AND machine_hash = ?2 AND revoked = 0
+          AND license_expires_at > ?3`,
+    )
+      .bind(keyHash, machineHash, now)
+      .first();
+    if (!row) return json({ ok: false, error: "invalid_or_used_key" }, 403);
+  }
+
+  const claims = {
+    v: 1,
+    license_id: row.license_id,
+    machine_hash: machineHash,
+    iat: now,
+    exp: row.license_expires_at,
+  };
+  return json({
+    ok: true,
+    token: await signToken(env, claims),
+    expires_at: row.license_expires_at,
+    server_time: now,
+  });
+}
+
+async function handleValidate(request, env) {
+  if (!(await rateLimit(env, request, "validate", 240, 3600))) {
+    return json({ ok: false, error: "rate_limited" }, 429);
+  }
+  let body;
+  try {
+    body = await readJson(request);
+  } catch {
+    return json({ ok: false, error: "bad_json" }, 400);
+  }
+  const machineHash = String(body.machine_hash ?? "").toLowerCase();
+  const claims = await verifyToken(env, body.token);
+  const now = nowSeconds();
+  if (
+    !claims ||
+    claims.v !== 1 ||
+    claims.machine_hash !== machineHash ||
+    typeof claims.exp !== "number" ||
+    claims.exp <= now
+  ) {
+    return json({ ok: false, error: "invalid_token", server_time: now }, 403);
+  }
+  const row = await env.DB.prepare(
+    `SELECT revoked, license_expires_at FROM license_keys
+      WHERE license_id = ?1 AND machine_hash = ?2`,
+  )
+    .bind(claims.license_id, machineHash)
+    .first();
+  if (!row || row.revoked !== 0 || row.license_expires_at <= now) {
+    return json({ ok: false, error: "revoked_or_expired", server_time: now }, 403);
+  }
+  return json({ ok: true, expires_at: row.license_expires_at, server_time: now });
+}
+
+async function handleAdmin(request, env, pathname) {
+  if (!(await isAdmin(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  if (pathname === "/admin/keys" && request.method === "POST") {
+    const { key, licenseId, claimExpiresAt } = await mintKey(env, "admin");
+    return json({ ok: true, key, license_id: licenseId, claim_expires_at: claimExpiresAt });
+  }
+  if (pathname === "/admin/revoke" && request.method === "POST") {
+    const body = await readJson(request).catch(() => ({}));
+    let result;
+    if (body.license_id) {
+      result = await env.DB.prepare("UPDATE license_keys SET revoked = 1 WHERE license_id = ?1")
+        .bind(String(body.license_id))
+        .run();
+    } else if (body.key) {
+      result = await env.DB.prepare("UPDATE license_keys SET revoked = 1 WHERE key_hash = ?1")
+        .bind(await sha256Hex(normalizeKey(body.key)))
+        .run();
+    } else {
+      return json({ ok: false, error: "license_id_or_key_required" }, 400);
+    }
+    return json({ ok: true, changed: result.meta.changes });
+  }
+  return json({ ok: false, error: "not_found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    try {
+      if (pathname === "/health") return json({ ok: true, server_time: nowSeconds() });
+      if (pathname === "/claim" && request.method === "GET") return await handleClaim(request, env);
+      if (pathname === "/activate" && request.method === "POST") return await handleActivate(request, env);
+      if (pathname === "/validate" && request.method === "POST") return await handleValidate(request, env);
+      if (pathname.startsWith("/admin/")) return await handleAdmin(request, env, pathname);
+      return json({ ok: false, error: "not_found" }, 404);
+    } catch (err) {
+      console.error(err);
+      return json({ ok: false, error: "server_error" }, 500);
+    }
+  },
+
+  // Daily cleanup (see [triggers] in wrangler.toml).
+  async scheduled(_event, env) {
+    const now = nowSeconds();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM rate_limits WHERE window_start < ?1").bind(now - 86400),
+      env.DB.prepare(
+        "DELETE FROM license_keys WHERE activated_at IS NULL AND claim_expires_at < ?1",
+      ).bind(now - 7 * 86400),
+    ]);
+  },
+};

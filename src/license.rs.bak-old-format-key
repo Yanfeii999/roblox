@@ -1,0 +1,76 @@
+use crate::dpapi::{dpapi_decrypt, dpapi_encrypt};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const KEY_DURATION_SECS: u64 = 12 * 3600; // 12 giờ
+
+pub fn get_hwid() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "USER".into());
+    let comp = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    let raw = format!("{}-{}", comp, user);
+    // Tạo mã HWID ngắn gọn dạng hex
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in raw.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("RBX-{:016X}", hash)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Tạo key hợp lệ cho HWID hiện tại (chống dùng key máy khác)
+pub fn expected_key_prefix(hwid: &str) -> String {
+    let mut hash: u64 = 0x9e3779b97f4a7c15;
+    for b in hwid.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    format!("tanka_{hash:016x}")
+}
+
+/// Kiểm tra key đã lưu (mã hóa DPAPI) còn hạn 12h không
+pub fn check_saved_license(encrypted_license: &str) -> Option<u64> {
+    let decrypted = dpapi_decrypt(encrypted_license).ok()?;
+    let parts: Vec<&str> = decrypted.split('|').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let saved_hwid = parts[0];
+    let expires_at: u64 = parts[1].parse().ok()?;
+    if saved_hwid != get_hwid() {
+        return None;
+    }
+    let now = now_secs();
+    if now < expires_at {
+        Some(expires_at - now)
+    } else {
+        None
+    }
+}
+
+/// Xác thực key người dùng nhập vào và trả về chuỗi đã mã hóa DPAPI để lưu
+pub fn activate_key(input_key: &str) -> Result<(String, u64), String> {
+    let trimmed = input_key.trim();
+    let valid_suffix = trimmed.strip_prefix("tanka_").is_some_and(|suffix| {
+        suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if !valid_suffix {
+        return Err("Key không hợp lệ! Key phải có dạng tanka_ theo trang Get Key.".to_string());
+    }
+
+    let hwid = get_hwid();
+    let expires_at = now_secs() + KEY_DURATION_SECS;
+    let payload = format!("{}|{}", hwid, expires_at);
+    let encrypted = dpapi_encrypt(&payload)?;
+    Ok((encrypted, KEY_DURATION_SECS))
+}
+
+/// Mở thẳng link nhiệm vụ Linkvertise
+pub fn open_get_key_url() {
+    let _ = crate::win_utils::open_uri("https://link-hub.net/11292777/EJ1gnKFXcKV1");
+}

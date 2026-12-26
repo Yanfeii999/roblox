@@ -1,0 +1,6 @@
+# Do not leak the build machine's paths (C:\Users\ADMIN\...) in the exe.
+[build]
+rustflags = [
+    "--remap-path-prefix=C:\\Users\\ADMIN=.",
+    "--remap-path-prefix=C:\\Users\\ADMIN\\Downloads\\Roblox.Account.Manager.3.7.2=.",
+]

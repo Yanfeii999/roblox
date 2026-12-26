@@ -1,0 +1,2364 @@
+#![windows_subsystem = "windows"]
+
+mod ai_chat;
+mod app_data;
+mod dpapi;
+mod effects;
+mod license;
+mod login_webview;
+mod music_player;
+mod roblox_api;
+mod vpngate;
+mod win_utils;
+
+use dpapi::{dpapi_decrypt, dpapi_encrypt, load_config, save_config, Account, AppConfig};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use effects::{BgEffect, EffectState};
+use music_player::MusicPlayer;
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+use win_utils::{
+    is_debugger_attached, optimize_roblox_processes, send_anti_afk_to_roblox, SingletonMutex,
+};
+
+enum UiMessage {
+    AccountAdded(Result<Account, String>),
+    LaunchResult(Result<String, String>),
+    Log(String),
+    VpnServersLoaded(Result<Vec<vpngate::VpnGateServer>, String>),
+    AiReply(Result<String, String>),
+    AiKeyCheck(Result<String, String>),
+    AiModelsLoaded(Result<Vec<String>, String>),
+}
+
+#[derive(PartialEq, Eq)]
+enum ActiveTab {
+    Launcher,
+    MusicAfk,
+    YoutubeVideo,
+    SocialWeb,
+    AntiAfk,
+    AiChat,
+    Theme,
+    Settings,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ThemePrefs {
+    version: u8,
+    selected_theme: String,
+    wallpaper_active: bool,
+    overlay_percent: u8,
+    effect_index: u8,
+    show_border: bool,
+    animate: bool,
+    rgb_border: bool,
+    dark_mode: bool,
+    bg_color: [u8; 4],
+    text_color: [u8; 4],
+    border_color: [u8; 4],
+}
+
+impl Default for ThemePrefs {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            selected_theme: "(Default White)".into(),
+            wallpaper_active: false,
+            overlay_percent: 20,
+            effect_index: 0,
+            show_border: true,
+            animate: false,
+            rgb_border: false,
+            dark_mode: false,
+            bg_color: [248, 250, 252, 255],
+            text_color: [15, 23, 42, 255],
+            border_color: [56, 189, 248, 255],
+        }
+    }
+}
+
+struct LauncherApp {
+    config: AppConfig,
+    selected_ids: HashSet<u64>,
+    confirm_delete_selected: bool,
+    logs: Vec<String>,
+    tx: Sender<UiMessage>,
+    rx: Receiver<UiMessage>,
+    _mutex: Option<SingletonMutex>,
+    active_tab: ActiveTab,
+
+    // Âm nhạc & Anti-AFK
+    music_title_input: String,
+    music_input: String,
+    music: MusicPlayer,
+    anti_afk_enabled: bool,
+    last_afk_tick: Instant,
+
+    // VPN Gate
+    vpn_state: std::sync::Arc<std::sync::Mutex<vpngate::VpnGateUiState>>,
+    vpn_servers: Vec<vpngate::VpnGateServer>,
+
+    // AI Chat & MCP
+    ai_cfg: ai_chat::AiConfig,
+    mcp_agent: usize,
+    ai_profiles: Vec<ai_chat::AiProfile>,
+    ai_selected_profile: Option<usize>,
+    ai_profile_status: String,
+    ai_key_check_busy: bool,
+    ai_models: Vec<String>,
+    ai_models_loading: bool,
+    ai_history: Vec<ai_chat::ChatMessage>,
+    ai_input: String,
+    ai_busy: bool,
+
+    // YouTube WebView
+    youtube_url_input: String,
+    youtube_lang_vi: bool,
+    app_lang_vi: bool,
+
+    // Discord Webhook
+    discord_webhook_url: String,
+    discord_notify_msg: String,
+
+    // Giao diện & Hiệu ứng
+    dark_mode: bool,
+    bg_color: Color32,
+    text_color: Color32,
+    border_color: Color32,
+    rgb_border: bool,
+    draw_border_decor: bool,
+    animate_effect: bool,
+    bg_effect: BgEffect,
+    effect_state: EffectState,
+    theme_files: Vec<PathBuf>,
+    bg_texture: Option<egui::TextureHandle>,
+    bg_frames: Vec<(egui::ColorImage, Duration)>,
+    bg_frame_idx: usize,
+    bg_last_frame: Instant,
+    overlay_percent: u8,
+    theme_filter: usize,
+    selected_theme_name: String,
+    theme_mp4_notice: bool,
+    logo_texture: Option<egui::TextureHandle>,
+    logo_frames: Vec<(egui::ColorImage, Duration)>,
+    logo_frame_idx: usize,
+    logo_last_frame: Instant,
+    active_theme_name: String,
+
+    // Bản quyền Key 12h
+    key_input: String,
+    key_status: String,
+    license_remaining_secs: Option<u64>,
+}
+
+impl LauncherApp {
+    fn new(cc: &eframe::CreationContext<'_>, mutex: Option<SingletonMutex>) -> Self {
+        setup_vietnamese_fonts(&cc.egui_ctx);
+        let _ = app_data::initialize();
+        let _ = theme_dir();
+        let _ = music_player::music_dir();
+        install_default_theme();
+        let theme_prefs = load_theme_prefs();
+        let theme_files = scan_theme_files();
+        let (tx, rx) = channel();
+        let config = load_config();
+        let ai_profiles = ai_chat::load_profiles();
+        let license_remaining_secs = license::check_saved_license(&config.encrypted_license);
+
+        let mut logs = Vec::new();
+        if mutex.is_some() {
+            logs.push("[HỆ THỐNG] Đã kích hoạt ROBLOX_singletonMutex & ROBLOX_singletonEvent.".into());
+        } else {
+            logs.push("[CẢNH BÁO] Không thể tạo ROBLOX_singletonMutex.".into());
+        }
+
+        let mut app = Self {
+            config,
+            selected_ids: HashSet::new(),
+            confirm_delete_selected: false,
+            logs,
+            tx,
+            rx,
+            _mutex: mutex,
+            active_tab: ActiveTab::MusicAfk,
+            music_title_input: String::new(),
+            music_input: String::new(),
+            music: MusicPlayer::default(),
+            anti_afk_enabled: false,
+            last_afk_tick: Instant::now(),
+            vpn_state: std::sync::Arc::new(std::sync::Mutex::new(vpngate::VpnGateUiState::default())),
+            vpn_servers: Vec::new(),
+            ai_cfg: ai_chat::AiConfig::default(),
+            mcp_agent: 0,
+            ai_profiles,
+            ai_selected_profile: None,
+            ai_profile_status: String::new(),
+            ai_key_check_busy: false,
+            ai_models: Vec::new(),
+            ai_models_loading: false,
+            ai_history: Vec::new(),
+            ai_input: String::new(),
+            ai_busy: false,
+            youtube_url_input: "https://www.youtube.com".to_string(),
+            youtube_lang_vi: true,
+            app_lang_vi: true,
+            discord_webhook_url: String::new(),
+            discord_notify_msg: String::new(),
+            dark_mode: theme_prefs.dark_mode,
+            bg_color: Color32::from_rgba_unmultiplied(theme_prefs.bg_color[0], theme_prefs.bg_color[1], theme_prefs.bg_color[2], theme_prefs.bg_color[3]),
+            text_color: Color32::from_rgba_unmultiplied(theme_prefs.text_color[0], theme_prefs.text_color[1], theme_prefs.text_color[2], theme_prefs.text_color[3]),
+            border_color: Color32::from_rgba_unmultiplied(theme_prefs.border_color[0], theme_prefs.border_color[1], theme_prefs.border_color[2], theme_prefs.border_color[3]),
+            rgb_border: theme_prefs.rgb_border,
+            draw_border_decor: theme_prefs.show_border,
+            animate_effect: theme_prefs.animate,
+            bg_effect: effect_from_index(theme_prefs.effect_index),
+            effect_state: EffectState::default(),
+            theme_files,
+            bg_texture: None,
+            bg_frames: Vec::new(),
+            bg_frame_idx: 0,
+            bg_last_frame: Instant::now(),
+            overlay_percent: theme_prefs.overlay_percent.min(90),
+            theme_filter: 0,
+            selected_theme_name: if theme_prefs.wallpaper_active { theme_prefs.selected_theme.clone() } else { "(Default White)".into() },
+            theme_mp4_notice: false,
+            logo_texture: None,
+            logo_frames: load_tanka_logo_frames(),
+            logo_frame_idx: 0,
+            logo_last_frame: Instant::now(),
+            active_theme_name: if theme_prefs.wallpaper_active { theme_prefs.selected_theme.clone() } else { "(Default White)".into() },
+            key_input: String::new(),
+            key_status: "Vui lòng nhập chìa khóa hoặc bấm Lấy chìa khóa để nhận chìa khóa có hạn 12 giờ.".into(),
+            license_remaining_secs,
+        };
+        if let Some((image, _)) = app.logo_frames.first() {
+            app.logo_texture = Some(cc.egui_ctx.load_texture("tanka_animated_logo", image.clone(), Default::default()));
+        }
+        if let Some(profile) = app.ai_profiles.first() {
+            if let Ok(key) = ai_chat::decrypt_profile_key(profile) {
+                app.ai_cfg.api_key = key;
+                app.ai_cfg.base_url = profile.base_url.clone();
+                app.ai_cfg.model = profile.model.clone();
+                app.ai_selected_profile = Some(0);
+            }
+        }
+        let theme_path = theme_prefs.wallpaper_active.then(|| app.theme_files.iter()
+            .find(|path| path.extension().map_or(true, |ext| !ext.eq_ignore_ascii_case("mp4"))
+                && path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&theme_prefs.selected_theme)))
+            .cloned()).flatten();
+        if let Some(path) = theme_path {
+            app.selected_theme_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            app.load_theme_asset(&cc.egui_ctx, &path);
+        }
+        app
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 100 {
+            self.logs.remove(0);
+        }
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        let mut visuals = if self.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.panel_fill = self.panel_background();
+        visuals.override_text_color = Some(self.text_color);
+        visuals.widgets.noninteractive.fg_stroke.color = self.text_color;
+        visuals.widgets.inactive.fg_stroke.color = self.text_color;
+        visuals.widgets.hovered.fg_stroke.color = self.text_color;
+        visuals.widgets.active.fg_stroke.color = self.text_color;
+        visuals.widgets.open.fg_stroke.color = self.text_color;
+        visuals.hyperlink_color = self.text_color;
+        visuals.warn_fg_color = self.text_color;
+        visuals.error_fg_color = self.text_color;
+
+        let accent = self.border_color;
+        let btn_bg = if self.dark_mode {
+            Color32::from_rgb(32, 36, 48)
+        } else {
+            Color32::WHITE
+        };
+
+        visuals.widgets.inactive.rounding = egui::Rounding::same(10.0);
+        visuals.widgets.inactive.bg_fill = btn_bg;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, accent);
+
+        visuals.widgets.hovered.rounding = egui::Rounding::same(10.0);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.8_f32, accent);
+
+        visuals.widgets.active.rounding = egui::Rounding::same(10.0);
+        visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, accent);
+
+        style.visuals = visuals;
+        ctx.set_style(style);
+    }
+
+    fn panel_background(&self) -> Color32 {
+        if self.bg_texture.is_some() {
+            return Color32::from_rgba_unmultiplied(11, 18, 33, 105);
+        }
+        Color32::from_rgba_unmultiplied(
+            self.bg_color.r(),
+            self.bg_color.g(),
+            self.bg_color.b(),
+            255,
+        )
+    }
+
+    fn load_theme_asset(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase) else {
+            return false;
+        };
+        if ext == "mp4" {
+            self.bg_frames.clear();
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        let mut frames = Vec::new();
+        if ext == "gif" {
+            if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)) {
+                if let Ok(decoded) = image::AnimationDecoder::into_frames(decoder).collect_frames() {
+                    frames = decoded.into_iter().map(|frame| {
+                        let (numerator, denominator) = frame.delay().numer_denom_ms();
+                        let delay_ms = if denominator == 0 { 80 } else { numerator / denominator }.max(30);
+                        let rgba = frame.into_buffer();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        (image, Duration::from_millis(delay_ms as u64))
+                    }).collect();
+                }
+            }
+        }
+        let image = if let Some((image, _)) = frames.first() {
+            image.clone()
+        } else {
+            let Ok(image) = image::load_from_memory(&bytes) else { return false };
+            let rgba = image.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+        };
+        self.bg_texture = Some(ctx.load_texture("theme_background", image, Default::default()));
+        self.bg_frames = frames;
+        self.bg_frame_idx = 0;
+        self.bg_last_frame = Instant::now();
+        self.active_theme_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        self.theme_mp4_notice = false;
+        true
+    }
+
+    fn advance_theme_animation(&mut self, ctx: &egui::Context) {
+        if !self.animate_effect || self.bg_frames.len() < 2 { return; }
+        let delay = self.bg_frames[self.bg_frame_idx].1;
+        let elapsed = self.bg_last_frame.elapsed();
+        if elapsed >= delay {
+            self.bg_frame_idx = (self.bg_frame_idx + 1) % self.bg_frames.len();
+            self.bg_last_frame = Instant::now();
+            if let Some(texture) = self.bg_texture.as_mut() {
+                texture.set(self.bg_frames[self.bg_frame_idx].0.clone(), Default::default());
+            }
+        }
+        ctx.request_repaint_after(delay.saturating_sub(elapsed.min(delay)));
+    }
+
+    fn advance_logo_animation(&mut self, ctx: &egui::Context) {
+        if self.logo_frames.len() < 2 { return; }
+        let delay = self.logo_frames[self.logo_frame_idx].1;
+        let elapsed = self.logo_last_frame.elapsed();
+        if elapsed >= delay {
+            self.logo_frame_idx = (self.logo_frame_idx + 1) % self.logo_frames.len();
+            self.logo_last_frame = Instant::now();
+            if let Some(texture) = self.logo_texture.as_mut() {
+                texture.set(self.logo_frames[self.logo_frame_idx].0.clone(), Default::default());
+            }
+        }
+        ctx.request_repaint_after(delay.saturating_sub(elapsed.min(delay)));
+    }
+
+    fn paint_wallpaper(&self, ui: &egui::Ui) {
+        if let Some(texture) = &self.bg_texture {
+            let painter = ui.painter();
+            let screen = ui.ctx().screen_rect();
+            painter.image(
+                texture.id(),
+                screen,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            let overlay_percent = self.overlay_percent.max(12).min(90);
+            let overlay_alpha = ((overlay_percent as f32 / 100.0) * 255.0) as u8;
+            if overlay_alpha > 0 {
+                painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(8, 18, 35, overlay_alpha));
+            }
+        }
+    }
+
+    fn save_theme_settings(&self) {
+        save_theme_prefs(&ThemePrefs {
+            version: 2,
+            selected_theme: self.active_theme_name.clone(),
+            wallpaper_active: self.bg_texture.is_some(),
+            overlay_percent: self.overlay_percent,
+            effect_index: effect_index(self.bg_effect),
+            show_border: self.draw_border_decor,
+            animate: self.animate_effect,
+            rgb_border: self.rgb_border,
+            dark_mode: self.dark_mode,
+            bg_color: self.bg_color.to_array(),
+            text_color: self.text_color.to_array(),
+            border_color: self.border_color.to_array(),
+        });
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_theme(ctx);
+        self.advance_theme_animation(ctx);
+        self.advance_logo_animation(ctx);
+        self.music.refresh_process_state();
+
+        let dropped_tracks: Vec<PathBuf> = ctx.input(|input| {
+            input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect()
+        });
+        for path in dropped_tracks {
+            if self.music.add_local_file(&path.to_string_lossy()) {
+                self.push_log(format!("[NHẠC] Đã thêm tệp: {}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+        }
+
+        if is_debugger_attached() {
+            std::process::exit(1);
+        }
+
+        if self.anti_afk_enabled && self.last_afk_tick.elapsed().as_secs() >= 35 + (self.logs.len() as u64 % 40) {
+            self.last_afk_tick = Instant::now();
+            let count = send_anti_afk_to_roblox();
+            if count > 0 {
+                self.push_log(format!("[ANTI-AFK/ANTI-BAN] Đã gửi thao tác ngẫu nhiên tới {} cửa sổ Roblox.", count));
+            }
+        }
+
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                UiMessage::AccountAdded(Ok(acc)) => {
+                    self.push_log(format!("[TÀI KHOẢN] Đã thêm: {} (ID: {})", acc.username, acc.user_id));
+                    self.config.accounts.retain(|a| a.user_id != acc.user_id);
+                    self.config.accounts.push(acc);
+                    let _ = save_config(&self.config);
+                }
+                UiMessage::AccountAdded(Err(e)) => {
+                    self.push_log(format!("[LỖI] Thêm tài khoản thất bại: {}", e));
+                }
+                UiMessage::LaunchResult(Ok(user)) => {
+                    self.push_log(format!("[LAUNCH] Đã mở Roblox cho {}", user));
+                }
+                UiMessage::LaunchResult(Err(e)) => {
+                    self.push_log(format!("[LỖI] Khởi chạy thất bại: {}", e));
+                }
+                UiMessage::Log(message) => self.push_log(message),
+                UiMessage::VpnServersLoaded(res) => match res {
+                    Ok(servers) => {
+                        self.push_log(format!("[VPNGate] Đã tải {} máy chủ.", servers.len()));
+                        self.vpn_servers = servers;
+                    }
+                    Err(e) => {
+                        self.push_log(format!("[VPNGate LỖI] {}", e));
+                    }
+                },
+                UiMessage::AiReply(res) => {
+                    self.ai_busy = false;
+                    match res {
+                        Ok(reply) => {
+                            self.ai_history.push(ai_chat::ChatMessage {
+                                role: "assistant".to_string(),
+                                content: reply,
+                            });
+                        }
+                        Err(e) => {
+                            let lower = e.to_ascii_lowercase();
+                            if lower.contains("429") || lower.contains("quota") || lower.contains("insufficient") || lower.contains("rate limit") {
+                                self.ai_history.push(ai_chat::ChatMessage {
+                                    role: "assistant".to_string(),
+                                    content: if self.app_lang_vi {
+                                        "API này đã hết quota hoặc chạm giới hạn hiện tại. Hãy kiểm tra trang quản lý của nhà cung cấp hoặc chọn một model/key khác đã lưu.".to_string()
+                                    } else {
+                                        "This API key has run out of quota or reached its current limit. Check the provider's usage page or select another saved model/key.".to_string()
+                                    },
+                                });
+                            }
+                            self.push_log(format!("[AI Chat LỖI] {}", e));
+                        }
+                    }
+                }
+                UiMessage::AiKeyCheck(res) => {
+                    self.ai_key_check_busy = false;
+                    self.ai_profile_status = match res {
+                        Ok(message) => message,
+                        Err(error) => format!("Kiểm tra thất bại: {error}"),
+                    };
+                }
+                UiMessage::AiModelsLoaded(res) => {
+                    self.ai_models_loading = false;
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            self.ai_models = models;
+                            self.ai_profile_status = if self.app_lang_vi { format!("Đã tải {count} model từ nhà cung cấp/key hiện tại.") } else { format!("Loaded {count} models for the current provider/key.") };
+                        }
+                        Err(error) => self.ai_profile_status = format!("Không tải được model: {error}"),
+                    }
+                }
+            }
+        }
+
+        // Màn hình khóa Key 12 giờ
+        if self.license_remaining_secs.is_none() {
+            let mut lock_style = (*ctx.style()).clone();
+            lock_style.visuals = egui::Visuals::light();
+            lock_style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
+            lock_style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_gray(165));
+            lock_style.visuals.widgets.inactive.rounding = egui::Rounding::same(36.0);
+            lock_style.visuals.widgets.noninteractive.rounding = egui::Rounding::same(36.0);
+            lock_style.visuals.widgets.hovered.bg_fill = Color32::from_gray(245);
+            lock_style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(120));
+            lock_style.visuals.widgets.active.bg_fill = Color32::from_rgb(240, 40, 220);
+            lock_style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+            lock_style.visuals.extreme_bg_color = Color32::WHITE;
+            lock_style.visuals.panel_fill = Color32::from_rgb(246, 246, 246);
+            lock_style.visuals.window_fill = Color32::WHITE;
+            ctx.set_style(lock_style);
+            let mut activated = false;
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                let area = ui.available_rect_before_wrap();
+                let bar = egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, area.min.y + 54.0));
+                let center_x = area.center().x + 38.0;
+                let place = |cx: f32, top: f32, width: f32, height: f32| egui::Rect::from_min_size(
+                    egui::pos2(cx - width * 0.5, area.min.y + top), egui::vec2(width, height));
+                ui.painter().rect_filled(area, 0.0, Color32::WHITE);
+                ui.painter().rect_stroke(area, 0.0, Stroke::new(1.0, Color32::from_gray(170)));
+                if let Some(logo) = &self.logo_texture {
+                    ui.put(egui::Rect::from_min_size(egui::pos2(bar.min.x + 32.0, bar.min.y + 8.0), egui::vec2(38.0, 38.0)),
+                        egui::Image::new(logo).fit_to_exact_size(egui::vec2(38.0, 38.0)));
+                }
+                ui.put(egui::Rect::from_min_size(egui::pos2(bar.min.x + 80.0, bar.min.y + 11.0), egui::vec2(140.0, 32.0)),
+                    egui::Label::new(RichText::new("TANKA").size(22.0).color(Color32::BLACK)));
+                let button = |label: &str| egui::Button::new(RichText::new(label).size(23.0).color(Color32::BLACK)).frame(false);
+                let close_rect = egui::Rect::from_min_size(egui::pos2(area.max.x - 75.0, area.min.y), egui::vec2(75.0, 54.0));
+                let max_rect = egui::Rect::from_min_size(egui::pos2(area.max.x - 150.0, area.min.y), egui::vec2(75.0, 54.0));
+                let min_rect = egui::Rect::from_min_size(egui::pos2(area.max.x - 225.0, area.min.y), egui::vec2(75.0, 54.0));
+                if ui.put(close_rect, button("×")).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if ui.put(max_rect, button(if maximized { "❐" } else { "□" })).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if ui.put(min_rect, button("−")).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
+                let drag_rect = egui::Rect::from_min_max(egui::pos2(bar.min.x + 225.0, bar.min.y), egui::pos2(bar.max.x - 225.0, bar.max.y));
+                if ui.interact(drag_rect, ui.id().with("key_titlebar_drag"), egui::Sense::click_and_drag()).dragged() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, Color32::from_gray(170)));
+                for x in [area.max.x - 225.0, area.max.x - 150.0, area.max.x - 75.0] {
+                    ui.painter().line_segment([egui::pos2(x, bar.min.y), egui::pos2(x, bar.max.y)], Stroke::new(1.0, Color32::from_gray(170)));
+                }
+                ui.put(place(center_x, 94.0, 500.0, 54.0), egui::Label::new(RichText::new(if self.app_lang_vi { "Xác minh chìa khóa" } else { "Verify key" }).size(40.0).color(Color32::BLACK)));
+                let hint = if self.app_lang_vi { "Vui lòng nhập chìa khóa:" } else { "Please enter the key:" };
+                ui.put(place(center_x, 191.0, 691.0, 75.0), egui::TextEdit::singleline(&mut self.key_input)
+                    .font(egui::FontId::proportional(24.0)).hint_text(hint).desired_width(691.0).margin(egui::vec2(30.0, 16.0)));
+                let action = |label: &str| egui::Button::new(RichText::new(label).size(19.0).color(Color32::BLACK))
+                    .fill(Color32::WHITE).stroke(Stroke::new(1.0, Color32::from_gray(165)))
+                    .rounding(egui::Rounding::same(23.0)).min_size(egui::vec2(189.0, 46.0));
+                let button_y = area.min.y + 294.0;
+                if ui.put(egui::Rect::from_min_size(egui::pos2(center_x - 322.0, button_y), egui::vec2(189.0, 46.0)), action(if self.app_lang_vi { "KÍCH HOẠT" } else { "ACTIVATE" })).clicked() {
+                    match license::activate_key(&self.key_input) {
+                        Ok((enc, secs)) => {
+                            self.config.encrypted_license = enc;
+                            let _ = save_config(&self.config);
+                            self.license_remaining_secs = Some(secs);
+                            self.push_log("[KEY] Kích hoạt thành công (Hạn 12 giờ).");
+                            activated = true;
+                        }
+                        Err(e) => self.key_status = e,
+                    }
+                }
+                if ui.put(egui::Rect::from_min_size(egui::pos2(center_x - 94.0, button_y), egui::vec2(189.0, 46.0)), action(if self.app_lang_vi { "LẤY CHÌA KHÓA" } else { "GETKEY" })).clicked() {
+                    license::open_get_key_url();
+                    self.key_status = if self.app_lang_vi { "Đã mở liên kết lấy key 12 giờ." } else { "Get Key link opened." }.into();
+                }
+                if ui.put(egui::Rect::from_min_size(egui::pos2(center_x + 134.0, button_y), egui::vec2(189.0, 46.0)), action("DISCORD")).clicked() {
+                    let _ = win_utils::open_uri("https://discord.gg/EYa7xjFQ9Q");
+                }
+                let lang_y = area.min.y + 376.0;
+                let lang_rect = egui::Rect::from_min_size(egui::pos2(center_x - 130.0, lang_y), egui::vec2(265.0, 56.0));
+                ui.painter().rect_filled(lang_rect, egui::Rounding::same(28.0), Color32::WHITE);
+                ui.painter().rect_stroke(lang_rect, egui::Rounding::same(28.0), Stroke::new(1.0, Color32::from_gray(150)));
+                let selected_rect = if self.app_lang_vi {
+                    egui::Rect::from_min_size(lang_rect.min, egui::vec2(130.0, 56.0))
+                } else {
+                    egui::Rect::from_min_size(egui::pos2(lang_rect.min.x + 135.0, lang_rect.min.y), egui::vec2(130.0, 56.0))
+                };
+                ui.painter().rect_filled(selected_rect, egui::Rounding::same(28.0), Color32::from_rgb(231, 36, 216));
+                ui.painter().rect_stroke(selected_rect, egui::Rounding::same(28.0), Stroke::new(1.0, Color32::from_gray(150)));
+                let vi_rect = egui::Rect::from_min_size(lang_rect.min, egui::vec2(132.0, 56.0));
+                let en_rect = egui::Rect::from_min_size(egui::pos2(lang_rect.min.x + 132.0, lang_rect.min.y), egui::vec2(133.0, 56.0));
+                let vi_response = ui.interact(vi_rect, ui.id().with("key_language_vi"), egui::Sense::click());
+                let en_response = ui.interact(en_rect, ui.id().with("key_language_en"), egui::Sense::click());
+                ui.painter().text(vi_rect.center(), egui::Align2::CENTER_CENTER, "VI", egui::FontId::proportional(20.0), if self.app_lang_vi { Color32::WHITE } else { Color32::BLACK });
+                ui.painter().text(en_rect.center(), egui::Align2::CENTER_CENTER, "EN", egui::FontId::proportional(20.0), if self.app_lang_vi { Color32::BLACK } else { Color32::WHITE });
+                if vi_response.clicked() {
+                    self.app_lang_vi = true;
+                    self.youtube_lang_vi = true;
+                }
+                if en_response.clicked() {
+                    self.app_lang_vi = false;
+                    self.youtube_lang_vi = false;
+                }
+                if !self.key_status.is_empty() && !self.key_status.starts_with("Vui lòng nhập") {
+                    ui.put(place(center_x, 438.0, 900.0, 16.0), egui::Label::new(RichText::new(&self.key_status).size(12.0).color(Color32::DARK_GRAY)));
+                }
+            });
+            if activated {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1180.0, 740.0)));
+            }
+            return;
+        }
+
+        // 1. TOP HEADER BAR
+        egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            self.paint_wallpaper(ui);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo_texture {
+                    ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(38.0, 38.0)));
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("TANKA").size(16.0).strong().color(self.text_color));
+                    let sub = if self.app_lang_vi {
+                        "© 2026 Yanfeii_9999 • TANKA. Mọi quyền được bảo lưu."
+                    } else {
+                        "© 2026 Yanfeii_9999 • TANKA. All rights reserved."
+                    };
+                    ui.label(RichText::new(sub).size(11.0).color(self.text_color));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (lang_rect, lang_response) = ui.allocate_exact_size(
+                        egui::vec2(78.0, 28.0),
+                        egui::Sense::click(),
+                    );
+                    let half_width = lang_rect.width() / 2.0;
+                    let vi_rect = egui::Rect::from_min_size(
+                        lang_rect.min,
+                        egui::vec2(half_width, lang_rect.height()),
+                    );
+                    let en_rect = egui::Rect::from_min_size(
+                        egui::pos2(lang_rect.min.x + half_width, lang_rect.min.y),
+                        egui::vec2(half_width, lang_rect.height()),
+                    );
+                    ui.painter().rect_filled(
+                        lang_rect,
+                        egui::Rounding::same(14.0),
+                        Color32::WHITE,
+                    );
+                    let selected_rect = if self.app_lang_vi { vi_rect } else { en_rect };
+                    ui.painter().rect_filled(
+                        selected_rect,
+                        egui::Rounding::same(14.0),
+                        self.border_color,
+                    );
+                    ui.painter().rect_stroke(
+                        lang_rect,
+                        egui::Rounding::same(14.0),
+                        Stroke::new(1.0, self.border_color),
+                    );
+                    ui.painter().text(
+                        vi_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "VI",
+                        egui::FontId::proportional(12.0),
+                        if self.app_lang_vi { Color32::WHITE } else { self.text_color },
+                    );
+                    ui.painter().text(
+                        en_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "EN",
+                        egui::FontId::proportional(12.0),
+                        if self.app_lang_vi { self.text_color } else { Color32::WHITE },
+                    );
+                    if lang_response.clicked() {
+                        if let Some(pointer) = lang_response.interact_pointer_pos() {
+                            self.app_lang_vi = pointer.x < lang_rect.center().x;
+                            self.youtube_lang_vi = self.app_lang_vi;
+                        }
+                    }
+                    let key_status = if self.app_lang_vi {
+                        "CHÌA KHÓA: ĐANG HOẠT ĐỘNG (12 giờ)"
+                    } else {
+                        "KEY: ACTIVE (12 hours)"
+                    };
+                    ui.label(RichText::new(key_status).color(self.text_color));
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        // 2. BOTTOM LOG PANEL (đã ẩn theo yêu cầu)
+
+        // 3. LEFT SIDEBAR
+        egui::SidePanel::left("left_sidebar").exact_width(185.0).show(ctx, |ui| {
+            self.paint_wallpaper(ui);
+            ui.add_space(6.0);
+            let vi = self.app_lang_vi;
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                ui.label(RichText::new(if vi { "TỔNG QUAN" } else { "OVERVIEW" }).size(11.0).strong().color(self.text_color));
+                ui.selectable_value(&mut self.active_tab, ActiveTab::Launcher, "Roblox");
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(if vi { "TIỆN ÍCH TREO MÁY" } else { "UTILITIES" }).size(11.0).strong().color(self.text_color));
+                ui.selectable_value(&mut self.active_tab, ActiveTab::MusicAfk, if vi { "Nghe nhạc (Link)" } else { "Music (Link)" });
+                ui.selectable_value(&mut self.active_tab, ActiveTab::YoutubeVideo, if vi { "Xem Video (YouTube)" } else { "YouTube Video" });
+                ui.selectable_value(&mut self.active_tab, ActiveTab::SocialWeb, if vi { "Mạng xã hội & Web" } else { "Social & Web" });
+                ui.selectable_value(&mut self.active_tab, ActiveTab::AntiAfk, "Anti-AFK & Anti-Ban");
+                ui.selectable_value(&mut self.active_tab, ActiveTab::AiChat, "AI Chat & MCP");
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(if vi { "GIAO DIỆN" } else { "APPEARANCE" }).size(11.0).strong().color(self.text_color));
+                ui.selectable_value(&mut self.active_tab, ActiveTab::Theme, if vi { "Giao diện" } else { "Theme" });
+                ui.selectable_value(&mut self.active_tab, ActiveTab::Settings, if vi { "Cài đặt" } else { "Settings" });
+            });
+        });
+
+        // 3.5 RIGHT PANEL (Tóm tắt nhanh như khung bên phải ảnh 2)
+        if self.active_tab != ActiveTab::MusicAfk {
+        egui::SidePanel::right("right_summary").exact_width(210.0).show(ctx, |ui| {
+            self.paint_wallpaper(ui);
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .stroke(Stroke::new(1.5_f32, self.border_color))
+                    .fill(self.panel_background())
+                .rounding(8.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(ui.available_height());
+                    ui.label(RichText::new(if self.app_lang_vi { "Tài khoản đã chọn" } else { "Selected Accounts" }).strong().color(self.text_color));
+                    ui.separator();
+                    let selected: Vec<&Account> = self
+                        .config
+                        .accounts
+                        .iter()
+                        .filter(|a| self.selected_ids.contains(&a.user_id))
+                        .collect();
+                    if selected.is_empty() {
+                        ui.label(RichText::new(if self.app_lang_vi { "(Chưa chọn tài khoản nào)" } else { "(No accounts selected)" }).size(12.0).color(self.text_color));
+                    } else {
+                        for acc in selected {
+                            ui.label(format!("• {}", acc.username));
+                        }
+                    }
+                });
+        });
+        }
+
+        // 4. CENTRAL PANEL
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.paint_wallpaper(ui);
+            egui::Frame::none()
+                .stroke(Stroke::new(1.5_f32, self.border_color))
+                .fill(self.panel_background())
+                .rounding(8.0)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(ui.available_height());
+                    match self.active_tab {
+                        ActiveTab::Launcher => self.ui_launcher(ui, ctx),
+                        ActiveTab::MusicAfk => self.ui_music_afk(ui),
+                        ActiveTab::YoutubeVideo => self.ui_youtube_video(ui),
+                        ActiveTab::SocialWeb => self.ui_social_web(ui),
+                        ActiveTab::AntiAfk => self.ui_anti_afk(ui),
+                        ActiveTab::AiChat => self.ui_ai_chat(ui, ctx),
+                        ActiveTab::Theme => self.ui_theme(ui),
+                        ActiveTab::Settings => self.ui_settings(ui),
+                    }
+                });
+        });
+
+        self.effect_state.update_and_draw(
+            ctx,
+            self.bg_effect,
+            self.animate_effect,
+            self.draw_border_decor,
+            self.rgb_border,
+            self.border_color,
+        );
+    }
+}
+
+impl LauncherApp {
+    fn ui_launcher(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let vi = self.app_lang_vi;
+        ui.label(RichText::new(if vi { "Khởi chạy nhiều cửa sổ Roblox" } else { "Launch Multiple Roblox Windows" }).size(14.0).strong());
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.label("Place ID:");
+            ui.add(egui::TextEdit::singleline(&mut self.config.last_place_id).desired_width(120.0));
+            ui.label(if vi { "Job ID (Tùy chọn):" } else { "Job ID (Optional):" });
+            ui.add(egui::TextEdit::singleline(&mut self.config.last_job_id).desired_width(180.0));
+        });
+
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("Add Account").clicked() {
+                self.push_log("[VPNGate] Đang tìm máy chủ độ trễ thấp từ vpngate.net...");
+                let tx = self.tx.clone();
+                let ctx_clone = ctx.clone();
+                let vpn_state = std::sync::Arc::clone(&self.vpn_state);
+                let cached = if self.vpn_servers.is_empty() {
+                    None
+                } else {
+                    Some(self.vpn_servers.clone())
+                };
+                std::thread::spawn(move || {
+                    let result = match vpngate::VpnGateConnection::connect(cached, vpn_state) {
+                        Ok((connection, srv)) => {
+                            let _ = tx.send(UiMessage::Log(format!(
+                                "[VPNGate] Đã kết nối {} ({}, {}ms). Mở đăng nhập Roblox...",
+                                srv.ip, srv.country_short, srv.ping_ms
+                            )));
+                            let account = login_webview::open_login_window()
+                                .ok_or_else(|| "Cửa sổ đăng nhập đã đóng trước khi lấy được cookie.".to_string())
+                                .and_then(|cookie| {
+                                    roblox_api::fetch_authenticated_user(&cookie)
+                                        .map(|user| (cookie, user))
+                                })
+                                .and_then(|(cookie, user)| {
+                                    dpapi_encrypt(&cookie).map(|encrypted_cookie| Account {
+                                        user_id: user.id,
+                                        username: user.name,
+                                        encrypted_cookie,
+                                    })
+                                });
+                            drop(connection);
+                            let _ = tx.send(UiMessage::Log("[VPNGate] Đã ngắt kết nối và xóa profile VPN tạm.".into()));
+                            account
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = tx.send(UiMessage::AccountAdded(result));
+                    ctx_clone.request_repaint();
+                });
+            }
+
+            if ui.button("Launch Selected").clicked() {
+                let targets: Vec<Account> = self
+                    .config
+                    .accounts
+                    .iter()
+                    .filter(|a| self.selected_ids.contains(&a.user_id))
+                    .cloned()
+                    .collect();
+
+                if targets.is_empty() {
+                    self.push_log("[CẢNH BÁO] Vui lòng tick chọn ít nhất một tài khoản!");
+                } else {
+                    let _ = save_config(&self.config);
+                    let place_id = self.config.last_place_id.clone();
+                    let job_id = self.config.last_job_id.clone();
+                    let tx = self.tx.clone();
+                    let ctx_clone = ctx.clone();
+
+                    self.push_log(format!("[LAUNCH] Đang khởi chạy {} tài khoản...", targets.len()));
+                    std::thread::spawn(move || {
+                        for (i, acc) in targets.into_iter().enumerate() {
+                            if i > 0 {
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                            }
+                            let res = dpapi_decrypt(&acc.encrypted_cookie).and_then(|cookie| {
+                                roblox_api::launch_roblox(&cookie, &place_id, &job_id)
+                                    .map(|_| acc.username)
+                            });
+                            let _ = tx.send(UiMessage::LaunchResult(res));
+                            ctx_clone.request_repaint();
+                        }
+                    });
+                }
+            }
+
+            if ui.button(if vi { "Tối ưu treo máy (RAM/CPU)" } else { "Optimize RAM/CPU" }).clicked() {
+                let count = optimize_roblox_processes();
+                self.push_log(format!("[TỐI ƯU] Đã tối ưu {} tiến trình RobloxPlayerBeta.exe", count));
+            }
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if vi { "Danh sách tài khoản:" } else { "Account List:" }).strong());
+            if ui.small_button(if vi { "Chọn tất cả" } else { "Select All" }).clicked() {
+                for acc in &self.config.accounts {
+                    self.selected_ids.insert(acc.user_id);
+                }
+            }
+            if ui.small_button(if vi { "Bỏ chọn" } else { "Deselect" }).clicked() {
+                self.selected_ids.clear();
+            }
+            let selected_count = self
+                .config
+                .accounts
+                .iter()
+                .filter(|account| self.selected_ids.contains(&account.user_id))
+                .count();
+            if ui
+                .add_enabled(
+                    selected_count > 0,
+                    egui::Button::new(if vi { "Xóa đã chọn" } else { "Delete Selected" }),
+                )
+                .clicked()
+            {
+                self.confirm_delete_selected = true;
+            }
+        });
+
+        egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+            for acc in &self.config.accounts {
+                let mut checked = self.selected_ids.contains(&acc.user_id);
+                if ui
+                    .checkbox(&mut checked, format!("{} (ID: {})", acc.username, acc.user_id))
+                    .changed()
+                {
+                    if checked {
+                        self.selected_ids.insert(acc.user_id);
+                    } else {
+                        self.selected_ids.remove(&acc.user_id);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        egui::Frame::none()
+            .fill(self.panel_background())
+            .stroke(egui::Stroke::new(1.0, self.border_color))
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.strong(if vi { "LƯU Ý KHI THÊM TÀI KHOẢN ROBLOX" } else { "NOTE BEFORE ADDING ROBLOX ACCOUNT" });
+                ui.add_space(2.0);
+                ui.label(if vi { "Trước khi nhấn Add Account, vui lòng:" } else { "Before clicking Add Account, please:" });
+                ui.label(if vi { "1. Tắt VPN đang kết nối trên Windows." } else { "1. Turn off any active VPN on Windows." });
+                ui.label(if vi { "2. Tắt Proxy (nếu đang sử dụng)." } else { "2. Turn off Proxy (if enabled)." });
+                ui.label(if vi { "3. Tắt Cloudflare WARP / 1.1.1.1." } else { "3. Turn off Cloudflare WARP / 1.1.1.1." });
+                ui.label(if vi { "4. Kiểm tra kết nối Internet bình thường." } else { "4. Check normal Internet connection." });
+                ui.label(if vi { "5. Sau đó nhấn Add Account để đăng nhập Roblox." } else { "5. Then click Add Account to log in to Roblox." });
+                ui.add_space(2.0);
+                ui.label(if vi {
+                    "Khuyến nghị: Sử dụng kết nối mạng trực tiếp, ổn định để tránh lỗi WebView2 và lỗi lấy Cookie."
+                } else {
+                    "Recommended: Use a direct, stable connection to avoid WebView2 and Cookie extraction errors."
+                });
+            });
+
+        if self.confirm_delete_selected {
+            let mut open = true;
+            let mut delete_selected = false;
+            let mut cancel_delete = false;
+            let selected_count = self
+                .config
+                .accounts
+                .iter()
+                .filter(|account| self.selected_ids.contains(&account.user_id))
+                .count();
+            egui::Window::new(if vi { "Xóa tài khoản đã chọn?" } else { "Delete selected accounts?" })
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(if vi {
+                        format!("Xóa {} tài khoản khỏi danh sách đã lưu trên máy này?", selected_count)
+                    } else {
+                        format!("Remove {} account(s) from this device's saved list?", selected_count)
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button(if vi { "Hủy" } else { "Cancel" }).clicked() {
+                            cancel_delete = true;
+                        }
+                        if ui.button(if vi { "Xóa tài khoản" } else { "Delete Accounts" }).clicked() {
+                            delete_selected = true;
+                        }
+                    });
+                });
+
+            if cancel_delete || delete_selected {
+                open = false;
+            }
+            self.confirm_delete_selected = open;
+            if delete_selected {
+                let selected_ids = self.selected_ids.clone();
+                self.config.accounts.retain(|account| !selected_ids.contains(&account.user_id));
+                self.selected_ids.clear();
+                self.confirm_delete_selected = false;
+                match save_config(&self.config) {
+                    Ok(()) => self.push_log(if vi {
+                        format!("[TÀI KHOẢN] Đã xóa {} tài khoản khỏi danh sách.", selected_count)
+                    } else {
+                        format!("[ACCOUNT] Removed {} account(s) from the saved list.", selected_count)
+                    }),
+                    Err(error) => self.push_log(format!("[LỖI] Không lưu được danh sách tài khoản: {}", error)),
+                }
+            }
+        }
+    }
+
+    fn ui_music_afk(&mut self, ui: &mut egui::Ui) {
+        let vi = self.app_lang_vi;
+        let playing_name = if self.music.is_playing {
+            self.music
+                .playlist
+                .get(self.music.current_idx)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| if vi { "Không rõ" } else { "Unknown" }.to_string())
+        } else {
+            if vi { "Đã dừng" } else { "Stopped" }.to_string()
+        };
+
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.2, self.border_color))
+            .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if vi { "♫  NGHE NHẠC" } else { "♫  MUSIC PLAYER" }).size(16.0).strong().color(self.text_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(if vi { format!("{} bài trong danh sách", self.music.playlist.len()) } else { format!("{} tracks in playlist", self.music.playlist.len()) }).color(self.text_color));
+                    let elapsed = self.music.current_elapsed().as_secs();
+                    ui.label(RichText::new(format!("{:02}:{:02} / --:--", elapsed / 60, elapsed % 60)).monospace().color(self.text_color));
+                });
+            });
+            ui.add_space(2.0);
+            let status = if self.music.is_paused {
+                if vi { "Đang tạm dừng" } else { "Paused" }
+            } else if self.music.is_playing {
+                if vi { "Đang phát" } else { "Playing" }
+            } else if vi {
+                "Sẵn sàng"
+            } else {
+                "Ready"
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("● {}", status)).strong().color(self.text_color));
+                ui.label(RichText::new(playing_name).size(13.0));
+            });
+            if let Some(error) = &self.music.last_error {
+                ui.label(RichText::new(error).size(12.0).color(Color32::from_rgb(220, 38, 38)));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(if vi { "Tên bài" } else { "Title" });
+                ui.add(egui::TextEdit::singleline(&mut self.music_title_input).desired_width(180.0).hint_text(if vi { "Tùy chọn" } else { "Optional" }));
+                ui.label(if vi { "YouTube / đường dẫn tệp" } else { "YouTube / file path" });
+                ui.add(egui::TextEdit::singleline(&mut self.music_input).desired_width(300.0).hint_text(if vi { "Dán link hoặc đường dẫn tệp nhạc" } else { "Paste link or audio file path" }));
+                if ui.button(if vi { "Chọn tệp…" } else { "Browse…" }).on_hover_text(if vi { "Chọn tệp nhạc trên máy hoặc kéo tệp vào cửa sổ" } else { "Select audio file or drag into window" }).clicked() {
+                    if let Some(path) = win_utils::choose_music_file() {
+                        self.music_input = path;
+                        if self.music_title_input.is_empty() {
+                            self.music_title_input = std::path::Path::new(&self.music_input)
+                                .file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(if vi { "＋ Thêm vào danh sách" } else { "＋ Add to List" }).clicked() {
+                    self.music.add_track(&self.music_title_input, &self.music_input);
+                    self.music_title_input.clear();
+                    self.music_input.clear();
+                }
+                if ui.button(if vi { "▶ Phát ngay" } else { "▶ Play Now" }).clicked() {
+                    if let Some(idx) = self.music.add_track(&self.music_title_input, &self.music_input) {
+                        self.music.current_idx = idx;
+                        self.music.play_current();
+                    }
+                    self.music_title_input.clear();
+                    self.music_input.clear();
+                }
+                if ui.button(if vi { "▶ Phát bài chọn" } else { "▶ Play Selected" }).clicked() {
+                    if let Some(idx) = self.music.selected_idx {
+                        if idx < self.music.playlist.len() { self.music.current_idx = idx; self.music.play_current(); }
+                    }
+                }
+                let del_btn = egui::Button::new(RichText::new(if vi { "Xóa bài" } else { "Delete" }).color(self.text_color))
+                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(239, 68, 68)));
+                if ui.add(del_btn).clicked() {
+                    if let Some(idx) = self.music.selected_idx {
+                        if idx < self.music.playlist.len() {
+                            if self.music.is_playing && self.music.current_idx == idx { self.music.stop(); }
+                            self.music.playlist.remove(idx);
+                            if self.music.current_idx > idx { self.music.current_idx -= 1; }
+                            if self.music.current_idx >= self.music.playlist.len() {
+                                self.music.current_idx = self.music.playlist.len().saturating_sub(1);
+                            }
+                            self.music.selected_idx = None;
+                            self.music.save_playlist();
+                        }
+                    }
+                }
+                let mut auto_loop = self.music.auto_loop;
+                if ui.checkbox(&mut auto_loop, if vi { "Tự lặp / chuyển bài" } else { "Repeat / skip to next track" }).changed() {
+                    self.music.set_auto_loop(auto_loop);
+                }
+            });
+            });
+
+        ui.add_space(6.0);
+        let mut remove_music_index: Option<usize> = None;
+        let mut play_music_index: Option<usize> = None;
+        let playlist_width = (ui.available_width() - 12.0).max(520.0);
+        let row_gap = ui.spacing().item_spacing.x;
+        let index_width = 34.0;
+        let title_width = 210.0;
+        let source_width = 132.0;
+        let remove_width = 42.0;
+        let link_width = (playlist_width - index_width - title_width - source_width - remove_width - row_gap * 4.0).max(120.0);
+        egui::Frame::none()
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.0_f32, self.border_color))
+            .rounding(6.0)
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_min_width(playlist_width);
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([index_width, 24.0], egui::Label::new(RichText::new("#").strong()));
+                        ui.add_sized([title_width, 24.0], egui::Label::new(RichText::new(if vi { "Tên bài hát" } else { "Track title" }).strong()));
+                        ui.add_sized([source_width, 24.0], egui::Label::new(RichText::new(if vi { "Nguồn phát" } else { "Source" }).strong()));
+                        ui.add_sized([link_width, 24.0], egui::Label::new(RichText::new(if vi { "Link / Đường dẫn âm thanh" } else { "Link / Audio path" }).strong()));
+                        ui.add_sized([remove_width, 24.0], egui::Label::new(RichText::new(if vi { "Xóa" } else { "Remove" }).strong()));
+                    });
+
+                    for i in 0..self.music.playlist.len() {
+                        let track = &self.music.playlist[i];
+                        let is_cur = self.music.is_playing && i == self.music.current_idx;
+                        let is_sel = self.music.selected_idx == Some(i);
+                        let idx_text = if is_cur { "▶".to_string() } else { (i + 1).to_string() };
+                        let row_height = 30.0;
+                        let (row_rect, row_response) = ui.allocate_exact_size(
+                            egui::vec2(playlist_width, row_height),
+                            egui::Sense::click(),
+                        );
+                        let row_tint = if is_sel {
+                            0.24
+                        } else if i % 2 == 0 {
+                            0.10
+                        } else {
+                            0.04
+                        };
+                        ui.painter().rect_filled(
+                            row_rect,
+                            egui::Rounding::same(5.0),
+                            self.border_color.linear_multiply(row_tint),
+                        );
+                        if is_sel {
+                            ui.painter().rect_stroke(
+                                row_rect,
+                                egui::Rounding::same(5.0),
+                                Stroke::new(1.0, self.border_color),
+                            );
+                        }
+                        let mut row_clicked = row_response.clicked();
+                        if row_clicked {
+                            self.music.selected_idx = Some(i);
+                            play_music_index = Some(i);
+                        }
+
+                        let mut cell_x = row_rect.left();
+                        let cell_rect = |x: f32, width: f32| {
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, row_rect.top()),
+                                egui::vec2(width, row_height),
+                            )
+                        };
+                        let response = ui.put(
+                            cell_rect(cell_x, index_width),
+                            egui::Label::new(idx_text)
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        );
+                        row_clicked |= response.clicked();
+                        cell_x += index_width + row_gap;
+
+                        let title_rt = if is_cur {
+                            RichText::new(&track.title).color(self.text_color).strong()
+                        } else {
+                            RichText::new(&track.title)
+                        };
+                        let response = ui.put(
+                            cell_rect(cell_x, title_width),
+                            egui::Label::new(title_rt)
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        );
+                        row_clicked |= response.clicked();
+                        cell_x += title_width + row_gap;
+
+                        let source = if !vi && track.source == "Tệp cục bộ" { "Local File" } else { &track.source };
+                        let response = ui.put(
+                            cell_rect(cell_x, source_width),
+                            egui::Label::new(source)
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        );
+                        row_clicked |= response.clicked();
+                        cell_x += source_width + row_gap;
+                        let response = ui.put(
+                            cell_rect(cell_x, link_width),
+                            egui::Label::new(&track.raw_url)
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        );
+                        row_clicked |= response.clicked();
+                        cell_x += link_width + row_gap;
+
+                        let remove_rect = cell_rect(cell_x, remove_width);
+                        let remove_button = ui.put(remove_rect, egui::Button::new(""));
+                        let center = remove_button.rect.center();
+                        let x_color = Color32::from_rgb(239, 68, 68);
+                        let x_half = egui::vec2(4.0, 4.0);
+                        ui.painter().line_segment(
+                            [center - x_half, center + x_half],
+                            Stroke::new(1.6, x_color),
+                        );
+                        ui.painter().line_segment(
+                            [center + egui::vec2(-x_half.x, x_half.y), center + egui::vec2(x_half.x, -x_half.y)],
+                            Stroke::new(1.6, x_color),
+                        );
+                        if remove_button.on_hover_text(if vi { "Xóa bài khỏi danh sách" } else { "Remove from playlist" }).clicked() {
+                            remove_music_index = Some(i);
+                        }
+                        if row_clicked {
+                            self.music.selected_idx = Some(i);
+                            play_music_index = Some(i);
+                        }
+                    }
+                });
+                if let Some(index) = remove_music_index {
+                    if index < self.music.playlist.len() {
+                        if self.music.is_playing && self.music.current_idx == index { self.music.stop(); }
+                        self.music.playlist.remove(index);
+                        if self.music.current_idx > index { self.music.current_idx -= 1; }
+                        if self.music.current_idx >= self.music.playlist.len() { self.music.current_idx = self.music.playlist.len().saturating_sub(1); }
+                        self.music.selected_idx = None;
+                        self.music.save_playlist();
+                    }
+                } else if let Some(index) = play_music_index {
+                    if index < self.music.playlist.len() {
+                        self.music.current_idx = index;
+                        self.music.selected_idx = Some(index);
+                        self.music.play_current();
+                    }
+                }
+            });
+
+        ui.add_space(4.0);
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.2, self.border_color))
+            .show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(if vi { "Điều khiển phát nhạc nền · vẫn phát khi chuyển tab" } else { "Background Playback Controls · keeps playing across tabs" }).strong());
+        ui.horizontal(|ui| {
+            if ui.add_sized([34.0, 28.0], egui::Button::new("|◀")).on_hover_text(if vi { "Bài trước" } else { "Previous" }).clicked() {
+                self.music.prev_track();
+            }
+            let pause_icon = if self.music.is_paused { "▶" } else { "Ⅱ" };
+            let pause_tip = if self.music.is_paused { if vi { "Tiếp tục" } else { "Resume" } } else { if vi { "Tạm dừng" } else { "Pause" } };
+            if ui.add_sized([34.0, 28.0], egui::Button::new(pause_icon)).on_hover_text(pause_tip).clicked() {
+                self.music.toggle_pause();
+            }
+            let stop_btn = egui::Button::new(RichText::new("■").color(self.text_color))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(239, 68, 68)));
+            if ui.add_sized([34.0, 28.0], stop_btn).on_hover_text(if vi { "Dừng hẳn" } else { "Stop" }).clicked() {
+                self.music.stop();
+            }
+            if ui.add_sized([34.0, 28.0], egui::Button::new("▶|")).on_hover_text(if vi { "Bài tiếp" } else { "Next" }).clicked() {
+                self.music.next_track();
+            }
+            if ui.add_sized([112.0, 28.0], egui::Button::new(if vi { "Thư mục nhạc" } else { "Music Folder" })).clicked() {
+                let _ = win_utils::open_uri(&music_player::music_dir().to_string_lossy());
+            }
+            if ui.add_sized([108.0, 28.0], egui::Button::new(if vi { "Quét tệp mới" } else { "Rescan Files" })).clicked() {
+                self.music.scan_local_music();
+            }
+            });
+        ui.horizontal(|ui| {
+            ui.add_sized([70.0, 26.0], egui::Label::new(if vi { "Âm lượng:" } else { "Volume:" }));
+            let mut volume = self.music.volume;
+            let slider_width = (ui.available_width() - 6.0).max(120.0);
+            if ui.add_sized([slider_width, 26.0], egui::Slider::new(&mut volume, 0..=100).show_value(true).suffix("%")).changed() {
+                self.music.set_volume(volume);
+            }
+        });
+        });
+    }
+
+    fn ui_youtube_video(&mut self, ui: &mut egui::Ui) {
+        let title = if self.app_lang_vi {
+            "Xem Video YouTube (WebView2 · Chặn quảng cáo)"
+        } else {
+            "YouTube Video Player (WebView2 · Ad-Free)"
+        };
+        ui.label(RichText::new(title).size(14.0).strong());
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(if self.app_lang_vi { "Link / Tìm kiếm:" } else { "Link / Search:" });
+            ui.add(egui::TextEdit::singleline(&mut self.youtube_url_input).desired_width(340.0));
+            if ui.button(if self.app_lang_vi { "Mở / Tìm (WebView2)" } else { "Open / Search (WebView2)" }).clicked() {
+                let raw = self.youtube_url_input.trim();
+                let (hl, gl, lang_arg) = if self.youtube_lang_vi {
+                    ("vi", "VN", "vi")
+                } else {
+                    ("en", "US", "en")
+                };
+                let base_url = if raw.is_empty() {
+                    format!("https://www.youtube.com/?hl={}&gl={}", hl, gl)
+                } else if raw.starts_with("http://") || raw.starts_with("https://") {
+                    let sep = if raw.contains('?') { '&' } else { '?' };
+                    format!("{}{}hl={}&gl={}", raw, sep, hl, gl)
+                } else {
+                    format!(
+                        "https://www.youtube.com/results?search_query={}&hl={}&gl={}",
+                        urlencoding::encode(raw),
+                        hl,
+                        gl
+                    )
+                };
+                login_webview::open_youtube_window(&base_url, lang_arg);
+                self.push_log(format!("[YouTube] Đang mở WebView2 ({}): {}", lang_arg, base_url));
+            }
+        });
+    }
+
+    fn ui_social_web(&mut self, ui: &mut egui::Ui) {
+        let vi = self.app_lang_vi;
+        ui.label(RichText::new(if vi { "Mạng xã hội & Trình duyệt (WebView2 · Bảo mật Token/Cookie)" } else { "Social & Browser (WebView2 · Token/Cookie Safe)" }).size(14.0).strong());
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (name, url) in [
+                ("Discord", "https://discord.com/app"),
+                ("Zalo", "https://chat.zalo.me"),
+                ("Facebook", "https://www.facebook.com"),
+                ("Telegram", "https://web.telegram.org"),
+                ("Instagram", "https://www.instagram.com"),
+                ("Snapchat", "https://web.snapchat.com"),
+                ("X", "https://x.com"),
+                ("WeChat", "https://wx.qq.com"),
+                (if vi { "Trình duyệt" } else { "Browser" }, "https://www.google.com"),
+            ] {
+                if ui.button(name).clicked() {
+                    login_webview::open_web_window(url, "vi", &format!("{} (WebView2)", name));
+                    self.push_log(format!("[WebView2] Đã mở {} (không lộ token/cookie).", name));
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(RichText::new(if vi { "Thông báo qua Discord Webhook" } else { "Discord Webhook Notification" }).strong());
+        ui.horizontal(|ui| {
+            ui.label("Webhook URL:");
+            ui.add(egui::TextEdit::singleline(&mut self.discord_webhook_url).password(true).desired_width(280.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Nội dung:" } else { "Message:" });
+            ui.add(egui::TextEdit::singleline(&mut self.discord_notify_msg).desired_width(240.0));
+            if ui.button(if vi { "Gửi thông báo" } else { "Send" }).clicked() {
+                let url = self.discord_webhook_url.trim().to_string();
+                let content = self.discord_notify_msg.trim().to_string();
+                if url.is_empty() || content.is_empty() {
+                    self.push_log("[Discord] Vui lòng nhập Webhook URL và nội dung.");
+                } else {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let res = reqwest::blocking::Client::new()
+                            .post(&url)
+                            .json(&serde_json::json!({ "content": content }))
+                            .send();
+                        match res {
+                            Ok(r) if r.status().is_success() => {
+                                let _ = tx.send(UiMessage::Log("[Discord] Đã gửi thông báo thành công.".into()));
+                            }
+                            Ok(r) => {
+                                let _ = tx.send(UiMessage::Log(format!("[Discord LỖI] HTTP {}", r.status())));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiMessage::Log(format!("[Discord LỖI] {}", e)));
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn ui_anti_afk(&mut self, ui: &mut egui::Ui) {
+        let vi = self.app_lang_vi;
+        ui.label(RichText::new("Anti-AFK & Anti-Ban").size(14.0).strong());
+        ui.separator();
+        ui.checkbox(&mut self.anti_afk_enabled, if vi { "Bật Anti-AFK + Anti-Ban (ngẫu nhiên phím & thời gian 35–75s)" } else { "Enable Anti-AFK + Anti-Ban (randomized keys & 35–75s interval)" });
+        ui.add_space(6.0);
+        if ui.button(if vi { "Gửi Anti-AFK ngay" } else { "Send Anti-AFK Now" }).clicked() {
+            let count = send_anti_afk_to_roblox();
+            self.push_log(format!("[ANTI-AFK] Đã gửi tín hiệu tới {} cửa sổ Roblox.", count));
+        }
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let vi = self.app_lang_vi;
+        ui.label(RichText::new(if vi { "Cài đặt & Thông tin chìa khóa" } else { "Settings & License Key Info" }).size(14.0).strong());
+        ui.separator();
+
+        let rem = license::check_saved_license(&self.config.encrypted_license);
+        self.license_remaining_secs = rem;
+
+        if let Some(secs) = rem {
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let s = secs % 60;
+            let msg = if vi {
+                format!("Trạng thái chìa khóa: ĐANG HOẠT ĐỘNG — Còn lại: {} giờ {} phút {} giây", h, m, s)
+            } else {
+                format!("Key Status: ACTIVE — Remaining: {}h {}m {}s", h, m, s)
+            };
+        ui.label(RichText::new(msg).color(self.text_color));
+        } else {
+            ui.label(RichText::new(if vi { "Trạng thái chìa khóa: ĐÃ HẾT HẠN hoặc CHƯA KÍCH HOẠT" } else { "Key Status: EXPIRED or NOT ACTIVATED" }).color(self.text_color));
+        }
+
+        let key_disp = if self.key_input.trim().is_empty() {
+            if vi { "(Đã lưu trong cấu hình DPAPI)".to_string() } else { "(Saved in DPAPI config)".to_string() }
+        } else {
+            self.key_input.trim().to_string()
+        };
+        ui.label(format!("{}: {}", if vi { "Chìa khóa hiện tại" } else { "Current Key" }, key_disp));
+        ui.add_space(10.0);
+
+        ui.label(RichText::new(if vi { "Gia hạn hoặc đổi chìa khóa mới:" } else { "Renew or change key:" }).strong());
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Nhập chìa khóa mới:" } else { "Enter New Key:" });
+            ui.add(egui::TextEdit::singleline(&mut self.key_input).desired_width(240.0));
+            if ui.button(if vi { "Kích hoạt" } else { "Activate" }).clicked() {
+                match license::activate_key(&self.key_input) {
+                    Ok((enc, secs)) => {
+                        self.config.encrypted_license = enc;
+                        let _ = save_config(&self.config);
+                        self.license_remaining_secs = Some(secs);
+                        self.key_status = if vi { "Gia hạn chìa khóa thành công (thêm 12 giờ)!".into() } else { "Key renewed successfully (+12 hours)!".into() };
+                        self.push_log("[KEY] Đã gia hạn / kích hoạt Key mới (+12 giờ).");
+                    }
+                    Err(e) => {
+                        self.key_status = e.clone();
+                        self.push_log(format!("[KEY LỖI] {}", e));
+                    }
+                }
+            }
+            if ui.button(if vi { "Lấy chìa khóa mới" } else { "Get New Key" }).clicked() {
+                license::open_get_key_url();
+                self.key_status = if vi { "Đã mở trang lấy chìa khóa mới!".into() } else { "Opened Get New Key page!".into() };
+                self.push_log("[KEY] Đã mở trang Get Key mới (Linkvertise).");
+            }
+            if ui.button("Discord").clicked() {
+                let _ = win_utils::open_uri("https://discord.gg/EYa7xjFQ9Q");
+                self.push_log("[Discord] Đã mở link tham gia Discord.");
+            }
+        });
+        ui.add_space(6.0);
+        let status_disp = if !vi && self.key_status == "Vui lòng nhập chìa khóa hoặc bấm Lấy chìa khóa để nhận chìa khóa có hạn 12 giờ." {
+            "Please enter your Key or click Get New Key to get a key valid for 12 hours."
+        } else {
+            self.key_status.as_str()
+        };
+        ui.label(status_disp);
+    }
+
+    fn ui_ai_chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let vi = self.app_lang_vi;
+        let providers = [
+            ("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-6.2-sol"),
+            ("DeepSeek", "https://api.deepseek.com/chat/completions", "deepseek-chat"),
+            ("Gemini (AI Studio)", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-3.8-flash"),
+            ("Groq", "https://api.groq.com/openai/v1/chat/completions", "openai/gpt-oss-120b"),
+            ("Grok", "https://api.x.ai/v1/chat/completions", "grok-3-mini"),
+            ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct"),
+            ("Claude (Anthropic)", "https://api.anthropic.com/v1/messages", "claude-opus-5-5"),
+            ("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-6.2-sol"),
+            ("ZenMux", "https://zenmux.ai/api/v1/chat/completions", "openai/chat-latest"),
+            ("Z.AI (GLM)", "https://api.z.ai/api/paas/v4/chat/completions", "glm-5.3"),
+            ("Mistral", "https://api.mistral.ai/v1/chat/completions", "mistral-large-latest"),
+            ("Cloudflare Workers AI", "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions", "@cf/meta/llama-3.1-8b-instruct"),
+        ];
+        let mut provider_idx = providers.iter().position(|(_, url, _)| *url == self.ai_cfg.base_url).unwrap_or(0);
+        let mut selected_profile = self.ai_selected_profile;
+        let mut check_key = false;
+        let mut load_models = false;
+
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.2, self.border_color))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.add(egui::Image::new((logo.id(), egui::vec2(48.0, 48.0))));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(if vi { "TANKA AI" } else { "TANKA AI" }).size(20.0).strong().color(self.text_color));
+                        let hour = local_hour();
+                        let greeting = match (vi, hour) {
+                            (true, 5..=10) => "Chào buổi sáng! Hôm nay mình giúp gì cho bạn?",
+                            (true, 11..=13) => "Chào buổi trưa! Bạn cần mình hỗ trợ gì?",
+                            (true, 14..=17) => "Chào buổi chiều! Mình có thể giúp gì?",
+                            (true, _) => "Chào buổi tối! Bạn muốn hỏi điều gì?",
+                            (false, 5..=10) => "Good morning! What can I help you with?",
+                            (false, 11..=13) => "Good afternoon! What can I help you with?",
+                            (false, 14..=17) => "Good afternoon! What can I help you with?",
+                            (false, _) => "Good evening! What would you like to ask?",
+                        };
+                        ui.label(RichText::new(greeting).size(16.0).color(self.text_color));
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.0, self.border_color))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(if vi { "Nhà cung cấp:" } else { "Provider:" });
+                    egui::ComboBox::from_id_salt("ai_provider_select")
+                        .selected_text(providers[provider_idx].0)
+                        .show_ui(ui, |ui| {
+                            for (index, (name, _, default_model)) in providers.iter().enumerate() {
+                                if ui.selectable_value(&mut provider_idx, index, *name).clicked() {
+                                    self.ai_cfg.base_url = providers[index].1.to_string();
+                                    self.ai_cfg.model = (*default_model).to_string();
+                                    self.ai_selected_profile = None;
+                                    selected_profile = None;
+                                    self.ai_models.clear();
+                                }
+                            }
+                        });
+                    ui.label(if vi { "Model:" } else { "Model:" });
+                    ui.add(egui::TextEdit::singleline(&mut self.ai_cfg.model).desired_width(200.0).hint_text("model id"));
+                    if ui.add_enabled(!self.ai_models_loading, egui::Button::new(if self.ai_models_loading { "Đang tải…" } else if vi { "Tải model mới" } else { "Load latest models" })).clicked() {
+                        load_models = true;
+                    }
+                    ui.checkbox(&mut self.ai_cfg.mcp_enabled, if vi { "Bật MCP" } else { "Enable MCP" });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if vi { "API Key:" } else { "API key:" });
+                    ui.add(egui::TextEdit::singleline(&mut self.ai_cfg.api_key).password(true).desired_width(280.0));
+                    if ui.add_enabled(!self.ai_key_check_busy, egui::Button::new(if self.ai_key_check_busy { "Đang kiểm tra…" } else if vi { "Kiểm tra API Key" } else { "Check API key" })).clicked() {
+                        check_key = true;
+                    }
+                    if ui.button(if vi { "Lưu model + key" } else { "Save model + key" }).clicked() {
+                        if self.ai_cfg.api_key.trim().is_empty() {
+                            self.ai_profile_status = if vi { "Nhập API key trước khi lưu." } else { "Enter an API key before saving." }.to_string();
+                        } else {
+                            match dpapi_encrypt(self.ai_cfg.api_key.trim()) {
+                                Ok(encrypted_api_key) => {
+                                    let profile = ai_chat::AiProfile {
+                                        name: format!("{} · {}", providers[provider_idx].0, self.ai_cfg.model.trim()),
+                                        base_url: self.ai_cfg.base_url.clone(),
+                                        model: self.ai_cfg.model.trim().to_string(),
+                                        encrypted_api_key,
+                                        account_id: self.ai_cfg.account_id.clone(),
+                                    };
+                                    if let Some(index) = self.ai_profiles.iter().position(|p| p.base_url == profile.base_url && p.model == profile.model && p.account_id == profile.account_id) {
+                                        self.ai_profiles[index] = profile;
+                                        self.ai_selected_profile = Some(index);
+                                    } else {
+                                        self.ai_profiles.push(profile);
+                                        self.ai_selected_profile = Some(self.ai_profiles.len() - 1);
+                                    }
+                                    selected_profile = self.ai_selected_profile;
+                                    self.ai_profile_status = match ai_chat::save_profiles(&self.ai_profiles) {
+                                        Ok(()) => if vi { "Đã lưu key mã hóa theo model trên máy này." } else { "Key saved encrypted per model on this PC." }.to_string(),
+                                        Err(error) => format!("Lưu thất bại: {error}"),
+                                    };
+                                }
+                                Err(error) => self.ai_profile_status = format!("Mã hóa key thất bại: {error}"),
+                            }
+                        }
+                    }
+                });
+                if provider_idx == 11 {
+                    ui.horizontal(|ui| {
+                        ui.label("Cloudflare Account ID:");
+                        ui.add(egui::TextEdit::singleline(&mut self.ai_cfg.account_id).desired_width(280.0).hint_text("Account ID"));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label(if vi { "Key đã lưu:" } else { "Saved keys:" });
+                    egui::ComboBox::from_id_salt("ai_saved_profiles")
+                        .selected_text(selected_profile.and_then(|i| self.ai_profiles.get(i)).map(|p| p.name.as_str()).unwrap_or(if vi { "Chọn model đã lưu" } else { "Select saved model" }))
+                        .show_ui(ui, |ui| {
+                            for (index, profile) in self.ai_profiles.iter().enumerate() {
+                                ui.selectable_value(&mut selected_profile, Some(index), &profile.name);
+                            }
+                        });
+                    if selected_profile != self.ai_selected_profile {
+                        if let Some(profile) = selected_profile.and_then(|i| self.ai_profiles.get(i)) {
+                            match ai_chat::decrypt_profile_key(profile) {
+                                Ok(key) => {
+                                    self.ai_cfg.api_key = key;
+                                    self.ai_cfg.base_url = profile.base_url.clone();
+                                    self.ai_cfg.model = profile.model.clone();
+                                    self.ai_cfg.account_id = profile.account_id.clone();
+                                    self.ai_models.clear();
+                                    self.ai_profile_status.clear();
+                                }
+                                Err(error) => self.ai_profile_status = format!("Không mở được key đã lưu: {error}"),
+                            }
+                        }
+                        self.ai_selected_profile = selected_profile;
+                    }
+                    if ui.add_enabled(selected_profile.is_some(), egui::Button::new(if vi { "Xóa model/key" } else { "Delete model/key" })).clicked() {
+                        if let Some(index) = selected_profile.filter(|i| *i < self.ai_profiles.len()) {
+                            self.ai_profiles.remove(index);
+                            self.ai_selected_profile = None;
+                            selected_profile = None;
+                            let _ = ai_chat::save_profiles(&self.ai_profiles);
+                            self.ai_profile_status = if vi { "Đã xóa cấu hình model và key." } else { "Model/key profile deleted." }.to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if vi { "Endpoint:" } else { "Endpoint:" });
+                    ui.add(egui::TextEdit::singleline(&mut self.ai_cfg.base_url).desired_width(460.0));
+                });
+                if !self.ai_profile_status.is_empty() {
+                    ui.label(RichText::new(&self.ai_profile_status).color(self.text_color));
+                }
+            });
+
+        if check_key {
+            if self.ai_cfg.api_key.trim().is_empty() {
+                self.ai_profile_status = if vi { "Nhập API key trước khi kiểm tra." } else { "Enter an API key before checking." }.to_string();
+            } else {
+                self.ai_key_check_busy = true;
+                self.ai_profile_status = if vi { "Đang kiểm tra key với nhà cung cấp…" } else { "Checking key with provider…" }.to_string();
+                let cfg = self.ai_cfg.clone();
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = ai_chat::check_api_key(&cfg);
+                    let _ = tx.send(UiMessage::AiKeyCheck(result));
+                    ctx.request_repaint();
+                });
+            }
+        }
+
+        if load_models {
+            if self.ai_cfg.api_key.trim().is_empty() {
+                self.ai_profile_status = if vi { "Nhập API key để tải model khả dụng." } else { "Enter an API key to load available models." }.to_string();
+            } else {
+                self.ai_models_loading = true;
+                self.ai_profile_status = if vi { "Đang lấy model mới nhất từ API…" } else { "Fetching current models from API…" }.to_string();
+                let cfg = self.ai_cfg.clone();
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = ai_chat::list_models(&cfg);
+                    let _ = tx.send(UiMessage::AiModelsLoaded(result));
+                    ctx.request_repaint();
+                });
+            }
+        }
+
+        if self.ai_cfg.mcp_enabled {
+            let agents = ["Codex", "Cursor", "Gemini CLI", "VS Code", "Claude Desktop", "Claude Code", "Antigravity"];
+            let mut config = embedded_mcp_client_config(self.mcp_agent);
+            egui::CollapsingHeader::new(if vi { "MCP tích hợp · cấu hình cho từng Agent" } else { "Built-in MCP · per-agent setup" })
+                .default_open(false).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(if vi { "Agent:" } else { "Agent:" });
+                        egui::ComboBox::from_id_salt("mcp_agent_select").selected_text(agents[self.mcp_agent])
+                            .show_ui(ui, |ui| for (i, agent) in agents.iter().enumerate() { ui.selectable_value(&mut self.mcp_agent, i, *agent); });
+                        if ui.button(if vi { "Sao chép cấu hình" } else { "Copy config" }).clicked() { ui.ctx().copy_text(config.clone()); }
+                        if ui.button(if vi { "Kiểm tra MCP tích hợp" } else { "Test embedded MCP" }).clicked() {
+                            match ai_chat::probe_embedded_mcp() {
+                                Ok(tools) => self.push_log(format!("[MCP] Tanka embedded · {}", tools.join(", "))),
+                                Err(error) => self.push_log(format!("[MCP ERROR] {error}")),
+                            }
+                        }
+                    });
+                    ui.add(egui::TextEdit::multiline(&mut config).desired_rows(4).desired_width(f32::INFINITY).code_editor());
+                    ui.label(RichText::new(embedded_mcp_client_location(self.mcp_agent)).size(11.0).color(self.text_color));
+                    ui.label(if vi { "Agent sẽ khởi chạy chính EXE này ở chế độ MCP stdio; không cần Python/server riêng. Mỗi Agent lưu cấu hình ở vị trí và định dạng riêng." } else { "The agent launches this same EXE in MCP stdio mode; no Python or sidecar server is needed. Each agent stores configuration in its own location and format." });
+                });
+        }
+
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.0, self.border_color))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("ai_chat_scroll").max_height(360.0).stick_to_bottom(true).show(ui, |ui| {
+                    if self.ai_history.is_empty() {
+                        ui.add_space(34.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(logo) = &self.logo_texture {
+                                ui.add(egui::Image::new((logo.id(), egui::vec2(82.0, 82.0))));
+                            }
+                            ui.label(RichText::new(if vi { "Bạn muốn bắt đầu với câu hỏi nào?" } else { "What would you like to ask?" }).size(22.0).strong().color(self.text_color));
+                        });
+                        ui.add_space(34.0);
+                    } else {
+                        for msg in &self.ai_history {
+                            let prefix = if msg.role == "user" { if vi { "Bạn" } else { "You" } } else { "Tanka AI" };
+                            egui::Frame::group(ui.style()).fill(self.panel_background()).stroke(Stroke::new(0.8, self.border_color)).show(ui, |ui| {
+                                ui.label(RichText::new(prefix).strong().color(self.text_color));
+                                ui.label(&msg.content);
+                            });
+                            ui.add_space(6.0);
+                        }
+                    }
+                    if self.ai_busy { ui.label(if vi { "AI đang trả lời…" } else { "AI is responding…" }); }
+                });
+            });
+
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            let mut model_options = if self.ai_models.is_empty() {
+                match provider_idx {
+                    0 => ["gpt-6.2-sol", "gpt-6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.4-mini"].as_slice(),
+                    1 => ["deepseek-chat", "deepseek-reasoner"].as_slice(),
+                    2 => ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"].as_slice(),
+                    3 => ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"].as_slice(),
+                    4 => ["grok-4.7", "grok-4.3", "grok-3-mini"].as_slice(),
+                    5 => ["meta/llama-3.3-70b-instruct", "nvidia/llama-3.1-nemotron-ultra-253b-v1"].as_slice(),
+                    6 => ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"].as_slice(),
+                    7 => ["anthropic/claude-opus-5.5", "google/gemini-3.8-flash", "openai/gpt-6.2-sol", "deepseek/deepseek-chat"].as_slice(),
+                    8 => ["openai/chat-latest", "anthropic/claude-opus-5.5", "deepseek/deepseek-v4-flash"].as_slice(),
+                    9 => ["glm-5.3", "glm-5.3-flash", "glm-5.2"].as_slice(),
+                    10 => ["mistral-large-latest", "mistral-medium-latest", "codestral-latest", "devstral-latest"].as_slice(),
+                    _ => ["@cf/meta/llama-3.1-8b-instruct", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/qwen/qwen3-30b-a3b-fp8"].as_slice(),
+                }.iter().map(|m| (*m).to_string()).collect()
+            } else { self.ai_models.clone() };
+            if !model_options.iter().any(|m| m == &self.ai_cfg.model) { model_options.insert(0, self.ai_cfg.model.clone()); }
+            egui::ComboBox::from_id_salt("ai_model_bottom")
+                .selected_text(&self.ai_cfg.model)
+                .show_ui(ui, |ui| {
+                    for model in &model_options {
+                        ui.selectable_value(&mut self.ai_cfg.model, model.clone(), model);
+                    }
+                });
+            ui.add(egui::TextEdit::singleline(&mut self.ai_input).desired_width(ui.available_width() - 120.0).hint_text(if vi { "Nhập câu hỏi cho AI…" } else { "Ask anything…" }));
+            if ui.add_enabled(!self.ai_busy, egui::Button::new(if vi { "Gửi" } else { "Send" })).clicked() && !self.ai_input.trim().is_empty() {
+                let prompt = self.ai_input.trim().to_string();
+                self.ai_input.clear();
+                self.ai_history.push(ai_chat::ChatMessage { role: "user".to_string(), content: prompt });
+                self.ai_busy = true;
+                let cfg = self.ai_cfg.clone();
+                let history = self.ai_history.clone();
+                let mcp_ctx = format!("Accounts: {} | Selected: {} | Anti-AFK: {}", self.config.accounts.len(), self.selected_ids.len(), self.anti_afk_enabled);
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = ai_chat::send_chat(&cfg, &history, Some(&mcp_ctx));
+                    let _ = tx.send(UiMessage::AiReply(result));
+                    ctx.request_repaint();
+                });
+            }
+            if ui.button(if vi { "Xóa chat" } else { "Clear chat" }).clicked() { self.ai_history.clear(); }
+        });
+    }
+
+    fn ui_theme(&mut self, ui: &mut egui::Ui) {
+        let vi = self.app_lang_vi;
+        let old_effect = self.bg_effect;
+        let old_overlay = self.overlay_percent;
+        let old_border = self.draw_border_decor;
+        let old_animate = self.animate_effect;
+        let old_rgb = self.rgb_border;
+        let old_dark = self.dark_mode;
+        let old_bg = self.bg_color;
+        let old_text = self.text_color;
+        let old_border_color = self.border_color;
+        let old_active = self.active_theme_name.clone();
+
+        ui.label(RichText::new(if vi { "Quản lý Theme động, ảnh nền & khung viền" } else { "Theme Library, Wallpaper & Border" }).size(14.0).strong());
+        ui.separator();
+        ui.label(if vi {
+            format!("Theme hiện tại: {}  |  Thư mục: {}", self.active_theme_name, theme_dir().display())
+        } else {
+            format!("Current theme: {}  |  Folder: {}", self.active_theme_name, theme_dir().display())
+        });
+        if self.theme_mp4_notice {
+            ui.label(RichText::new(if vi { "Tệp MP4 được liệt kê, nhưng hình nền động hiện chỉ phát GIF." } else { "MP4 files are listed, but animated wallpaper playback currently supports GIF." }).color(self.text_color));
+        }
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Danh sách:" } else { "Library:" });
+            egui::ComboBox::from_id_salt("theme_filter")
+                .selected_text(match (vi, self.theme_filter) {
+                    (true, 1) => "Theme động",
+                    (true, 2) => "Ảnh tĩnh",
+                    (false, 1) => "Dynamic themes",
+                    (false, 2) => "Static images",
+                    (true, _) => "Tất cả theme",
+                    (false, _) => "All themes",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.theme_filter, 0, if vi { "Tất cả theme" } else { "All themes" });
+                    ui.selectable_value(&mut self.theme_filter, 1, if vi { "Theme động" } else { "Dynamic themes" });
+                    ui.selectable_value(&mut self.theme_filter, 2, if vi { "Ảnh tĩnh" } else { "Static images" });
+                });
+            if ui.button(if vi { "Quét lại" } else { "Rescan" }).clicked() {
+                install_default_theme();
+                self.theme_files = scan_theme_files();
+            }
+            if ui.button(if vi { "Mở thư mục Theme" } else { "Open Theme Folder" }).clicked() {
+                let _ = win_utils::open_uri(&theme_dir().to_string_lossy());
+            }
+        });
+
+        egui::Frame::group(ui.style())
+            .fill(self.panel_background())
+            .stroke(Stroke::new(1.2_f32, self.border_color))
+            .show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                egui::Grid::new("theme_catalog").striped(true).num_columns(5).show(ui, |ui| {
+                    for title in [
+                        if vi { "Tên Theme" } else { "Theme Name" },
+                        if vi { "Loại" } else { "Type" },
+                        if vi { "Kích thước ảnh" } else { "Dimensions" },
+                        if vi { "Dung lượng" } else { "Size" },
+                        if vi { "Vị trí" } else { "Location" },
+                    ] {
+                        ui.label(RichText::new(title).strong());
+                    }
+                    ui.end_row();
+
+                    if self.theme_filter != 1 {
+                        if ui.selectable_label(self.active_theme_name == "(Default White)", if vi { "(Mặc định — Nền trắng)" } else { "(Default — White background)" }).clicked() {
+                            self.selected_theme_name = "(Default White)".into();
+                            self.active_theme_name = "(Default White)".into();
+                            self.bg_texture = None;
+                            self.bg_frames.clear();
+                            self.dark_mode = false;
+                            self.bg_color = Color32::from_rgb(248, 250, 252);
+                            self.text_color = Color32::from_rgb(15, 23, 42);
+                            self.border_color = Color32::from_rgb(56, 189, 248);
+                            self.overlay_percent = 20;
+                            self.rgb_border = false;
+                            self.draw_border_decor = true;
+                        }
+                        ui.label(if vi { "Nền trắng" } else { "White background" });
+                        ui.label("—");
+                        ui.label("—");
+                        ui.label(if vi { "Hệ thống" } else { "System" });
+                        ui.end_row();
+                    }
+
+                    for path in self.theme_files.clone() {
+                        let Some(ext) = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase) else { continue };
+                        let is_dynamic = ext == "gif" || ext == "mp4";
+                        if (self.theme_filter == 1 && !is_dynamic) || (self.theme_filter == 2 && is_dynamic) { continue; }
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let kind = match ext.as_str() {
+                            "gif" => if vi { "Động (GIF)" } else { "Animated (GIF)" },
+                            "mp4" => if vi { "Động (MP4)" } else { "Animated (MP4)" },
+                            _ => if vi { "Ảnh tĩnh" } else { "Static image" },
+                        };
+                        let dimensions = image::image_dimensions(&path)
+                            .map(|(w, h)| format!("{} × {}", w, h))
+                            .unwrap_or_else(|_| "—".into());
+                        let size = std::fs::metadata(&path).map(|m| format_theme_size(m.len())).unwrap_or_else(|_| "—".into());
+                        let location = if path.parent() == Some(theme_dir().as_path()) { "Theme\\".to_string() } else {
+                            format!("Theme\\{}", path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy())
+                        };
+                        if ui.selectable_label(self.active_theme_name.eq_ignore_ascii_case(&name), name.clone()).clicked() {
+                            self.selected_theme_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                            if !self.load_theme_asset(ui.ctx(), &path) {
+                                self.theme_mp4_notice = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+                            }
+                        }
+                        ui.label(kind);
+                        ui.label(dimensions);
+                        ui.label(size);
+                        ui.label(location);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new(if vi { "Tùy chỉnh giao diện theo mùa:" } else { "Seasonal theme customization:" }).strong());
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Độ phủ tối nền:" } else { "Background overlay:" });
+            ui.add(egui::Slider::new(&mut self.overlay_percent, 0..=80).suffix("%"));
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.draw_border_decor, if vi { "Viền & ánh sáng nổi bật" } else { "Border & glow highlight" });
+            ui.checkbox(&mut self.animate_effect, if vi { "Họa tiết mùa" } else { "Seasonal ornaments" });
+            ui.checkbox(&mut self.rgb_border, if vi { "Viền RGB" } else { "RGB border" });
+        });
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Mùa & họa tiết:" } else { "Season & ornaments:" });
+            egui::ComboBox::from_id_salt("effect_combo")
+                .selected_text(self.bg_effect.label_lang(vi))
+                .show_ui(ui, |ui| {
+                    for eff in [
+                        BgEffect::None,
+                        BgEffect::Sakura,
+                        BgEffect::Rain,
+                        BgEffect::Tsunami,
+                        BgEffect::Snow,
+                        BgEffect::Autumn,
+                    ] {
+                        ui.selectable_value(&mut self.bg_effect, eff, eff.label_lang(vi));
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Chế độ nền:" } else { "Background mode:" });
+            if ui.radio_value(&mut self.dark_mode, false, if vi { "Sáng" } else { "Light" }).clicked() {
+                self.bg_color = Color32::from_rgb(248, 250, 252);
+                self.text_color = Color32::from_rgb(15, 23, 42);
+            }
+            if ui.radio_value(&mut self.dark_mode, true, if vi { "Tối" } else { "Dark" }).clicked() {
+                self.bg_color = Color32::from_rgb(20, 22, 30);
+                self.text_color = Color32::from_rgb(235, 240, 250);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(if vi { "Màu nền:" } else { "Background:" });
+            let bg_changed = color_preset_picker(ui, "theme_bg_color", &mut self.bg_color, vi, &[
+                ("Trắng", "White", Color32::from_rgb(248, 250, 252)),
+                ("Xám sáng", "Light gray", Color32::from_rgb(226, 232, 240)),
+                ("Xanh đêm", "Navy", Color32::from_rgb(12, 18, 32)),
+                ("Tím đêm", "Night purple", Color32::from_rgb(34, 20, 42)),
+                ("Xanh than", "Blue charcoal", Color32::from_rgb(24, 44, 66)),
+                ("Xanh ngọc", "Teal", Color32::from_rgb(20, 83, 85)),
+                ("Đỏ rượu", "Burgundy", Color32::from_rgb(92, 30, 53)),
+                ("Nâu ấm", "Warm brown", Color32::from_rgb(91, 62, 42)),
+                ("Tím khói", "Smoky violet", Color32::from_rgb(73, 58, 99)),
+                ("Hồng phấn", "Soft rose", Color32::from_rgb(255, 228, 238)),
+                ("Xanh băng", "Ice blue", Color32::from_rgb(219, 238, 250)),
+                ("Kem", "Cream", Color32::from_rgb(255, 244, 220)),
+                ("Đen", "Black", Color32::from_rgb(10, 10, 14)),
+            ]);
+            if bg_changed {
+                self.dark_mode = self.bg_color.r() as u32 * 299
+                    + self.bg_color.g() as u32 * 587
+                    + self.bg_color.b() as u32 * 114 < 128_000;
+                self.text_color = if self.dark_mode {
+                    Color32::from_rgb(241, 245, 249)
+                } else {
+                    Color32::from_rgb(15, 23, 42)
+                };
+            }
+            ui.label(if vi { "Màu chữ:" } else { "Text:" });
+            color_preset_picker(ui, "theme_text_color", &mut self.text_color, vi, &[
+                ("Than đậm", "Charcoal", Color32::from_rgb(15, 23, 42)),
+                ("Trắng", "White", Color32::from_rgb(241, 245, 249)),
+                ("Kem", "Ivory", Color32::from_rgb(255, 239, 205)),
+                ("Vàng", "Gold", Color32::from_rgb(250, 204, 21)),
+                ("Hồng", "Pink", Color32::from_rgb(244, 114, 182)),
+                ("Xanh da trời", "Sky blue", Color32::from_rgb(56, 189, 248)),
+                ("Xanh ngọc", "Mint", Color32::from_rgb(110, 231, 183)),
+                ("Tím nhạt", "Lavender", Color32::from_rgb(196, 181, 253)),
+                ("Cam", "Orange", Color32::from_rgb(251, 146, 60)),
+                ("Đỏ", "Red", Color32::from_rgb(248, 113, 113)),
+                ("Xanh biển", "Ocean blue", Color32::from_rgb(96, 165, 250)),
+                ("Xám sáng", "Light gray", Color32::from_rgb(203, 213, 225)),
+                ("Xanh lá", "Green", Color32::from_rgb(74, 222, 128)),
+            ]);
+            ui.label(if vi { "Viền:" } else { "Border:" });
+            color_preset_picker(ui, "theme_border_color", &mut self.border_color, vi, &[
+                ("Xanh", "Blue", Color32::from_rgb(59, 130, 246)),
+                ("Xanh cyan", "Cyan", Color32::from_rgb(56, 189, 248)),
+                ("Hồng", "Pink", Color32::from_rgb(244, 114, 182)),
+                ("Vàng", "Gold", Color32::from_rgb(245, 190, 70)),
+                ("Tím", "Violet", Color32::from_rgb(168, 85, 247)),
+                ("Xanh lá", "Green", Color32::from_rgb(34, 197, 94)),
+                ("Cam", "Orange", Color32::from_rgb(249, 115, 22)),
+                ("Đỏ", "Red", Color32::from_rgb(239, 68, 68)),
+                ("Trắng", "White", Color32::from_rgb(241, 245, 249)),
+                ("Bạc", "Silver", Color32::from_rgb(148, 163, 184)),
+                ("Ngọc lam", "Turquoise", Color32::from_rgb(20, 184, 166)),
+                ("Hồng đào", "Coral pink", Color32::from_rgb(251, 113, 133)),
+                ("Chàm", "Indigo", Color32::from_rgb(99, 102, 241)),
+            ]);
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(if vi { "Áp dụng Theme" } else { "Apply Theme" }).clicked() {
+                if self.selected_theme_name == "(Default White)" {
+                    self.dark_mode = false;
+                    self.bg_color = Color32::from_rgb(248, 250, 252);
+                    self.text_color = Color32::from_rgb(15, 23, 42);
+                    self.border_color = Color32::from_rgb(56, 189, 248);
+                    self.bg_effect = BgEffect::Snow;
+                    self.overlay_percent = 20;
+                    self.rgb_border = false;
+                    self.draw_border_decor = true;
+                    self.animate_effect = true;
+                    self.bg_texture = None;
+                    self.bg_frames.clear();
+                    self.active_theme_name = "(Default White)".into();
+                    self.theme_mp4_notice = false;
+                } else if let Some(path) = self.theme_files.iter().find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&self.selected_theme_name))).cloned() {
+                    if !self.load_theme_asset(ui.ctx(), &path) {
+                        self.theme_mp4_notice = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+                    }
+                }
+            }
+            if ui.button(if self.animate_effect { if vi { "Tạm dừng động" } else { "Pause dynamic" } } else { if vi { "Tiếp tục động" } else { "Resume dynamic" } }).clicked() {
+                self.animate_effect = !self.animate_effect;
+            }
+            if ui.button(if vi { "Về mặc định" } else { "Reset Default" }).clicked() {
+                self.dark_mode = false;
+                self.bg_color = Color32::from_rgb(248, 250, 252);
+                self.text_color = Color32::from_rgb(15, 23, 42);
+                self.bg_effect = BgEffect::Snow;
+                self.border_color = Color32::from_rgb(56, 189, 248);
+                self.rgb_border = false;
+                self.draw_border_decor = true;
+                self.animate_effect = true;
+                self.overlay_percent = 20;
+                self.selected_theme_name = "(Default White)".into();
+                self.bg_texture = None;
+                self.bg_frames.clear();
+                self.active_theme_name = "(Default White)".into();
+                self.theme_mp4_notice = false;
+            }
+        });
+        ui.label(RichText::new(if vi { "Theme được lưu và khôi phục tự động khi mở ứng dụng." } else { "Theme settings save and restore automatically when the app starts." }).size(11.0).color(self.text_color));
+
+        if self.active_theme_name != old_active || self.bg_effect != old_effect || self.overlay_percent != old_overlay
+            || self.draw_border_decor != old_border || self.animate_effect != old_animate || self.rgb_border != old_rgb
+            || self.dark_mode != old_dark || self.bg_color != old_bg || self.text_color != old_text || self.border_color != old_border_color {
+            self.save_theme_settings();
+        }
+    }
+}
+
+fn theme_dir() -> PathBuf {
+    let dir = app_data::theme_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn embedded_mcp_client_config(agent: usize) -> String {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Tanka.exe"));
+    let command = exe.to_string_lossy().to_string();
+    if agent == 0 {
+        let toml_path = command.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("[mcp_servers.tanka]\ncommand = \"{toml_path}\"\nargs = [\"--mcp-server\"]\n")
+    } else {
+        let mut server = serde_json::json!({"command": command, "args": ["--mcp-server"]});
+        if matches!(agent, 1 | 3 | 5) { server["type"] = serde_json::Value::String("stdio".into()); }
+        let root_key = if agent == 3 { "servers" } else { "mcpServers" };
+        serde_json::to_string_pretty(&serde_json::json!({root_key: {"tanka": server}})).unwrap_or_default()
+    }
+}
+
+fn embedded_mcp_client_location(agent: usize) -> &'static str {
+    match agent {
+        0 => "Codex · %USERPROFILE%\\.codex\\config.toml",
+        1 => "Cursor · %USERPROFILE%\\.cursor\\mcp.json",
+        2 => "Gemini CLI · %USERPROFILE%\\.gemini\\settings.json",
+        3 => "VS Code · .vscode\\mcp.json",
+        4 => "Claude Desktop · %APPDATA%\\Claude\\claude_desktop_config.json",
+        5 => "Claude Code · .mcp.json",
+        _ => "Antigravity CLI · %USERPROFILE%\\.gemini\\config\\mcp_config.json · App/IDE: chọn Copy Config File Path trong MCP Servers",
+    }
+}
+
+fn install_default_theme() {
+    let target = theme_dir().join("Winter Snow Maiden.gif");
+    if !target.exists() {
+        const WINTER_THEME: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/Theme/Winter Snow Maiden.gif"));
+        let _ = std::fs::write(target, WINTER_THEME);
+    }
+}
+
+fn theme_prefs_path() -> PathBuf {
+    theme_dir().join("theme-config.json")
+}
+
+fn load_theme_prefs() -> ThemePrefs {
+    let Ok(bytes) = std::fs::read(theme_prefs_path()) else {
+        return ThemePrefs::default();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return ThemePrefs::default();
+    };
+    // Older builds stored a selected filename but couldn't distinguish a chosen wallpaper
+    // from the default startup state. Treat that legacy state as the clean default theme.
+    if value.get("wallpaper_active").is_none() {
+        return ThemePrefs::default();
+    }
+    let mut prefs: ThemePrefs = serde_json::from_value(value.clone()).unwrap_or_default();
+    let version = value.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if version < 2 {
+        // Remove the old default snowfall once while preserving future user selections.
+        prefs.version = 2;
+        prefs.effect_index = 0;
+        prefs.animate = false;
+        save_theme_prefs(&prefs);
+    }
+    prefs
+}
+
+fn save_theme_prefs(prefs: &ThemePrefs) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
+        let _ = std::fs::write(theme_prefs_path(), bytes);
+    }
+}
+
+fn color_preset_picker(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    color: &mut Color32,
+    vi: bool,
+    choices: &[(&str, &str, Color32)],
+) -> bool {
+    let selected = choices
+        .iter()
+        .find(|(_, _, candidate)| candidate == color)
+        .map(|(vi_name, en_name, _)| if vi { *vi_name } else { *en_name })
+        .unwrap_or(if vi { "Tùy chỉnh" } else { "Custom" });
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .width(112.0)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for (vi_name, en_name, value) in choices {
+                changed |= ui
+                    .selectable_value(color, *value, if vi { *vi_name } else { *en_name })
+                    .changed();
+            }
+        });
+    changed
+}
+
+fn format_theme_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1_024 {
+        format!("{:.0} KB", bytes as f64 / 1_024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn effect_from_index(index: u8) -> BgEffect {
+    match index {
+        1 => BgEffect::Sakura,
+        2 => BgEffect::Rain,
+        3 => BgEffect::Tsunami,
+        4 => BgEffect::Snow,
+        5 => BgEffect::Autumn,
+        _ => BgEffect::None,
+    }
+}
+
+fn effect_index(effect: BgEffect) -> u8 {
+    match effect {
+        BgEffect::None => 0,
+        BgEffect::Sakura => 1,
+        BgEffect::Rain => 2,
+        BgEffect::Tsunami => 3,
+        BgEffect::Snow => 4,
+        BgEffect::Autumn => 5,
+    }
+}
+
+fn scan_theme_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![theme_dir()];
+    while let Some(dir) = pending.pop() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ["png", "jpg", "jpeg", "bmp", "gif", "mp4"].iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
+                }) {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+    files
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|arg| arg == "--mcp-server") {
+        ai_chat::run_embedded_mcp();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--login") {
+        let result_file = args
+            .windows(2)
+            .find(|pair| pair[0] == "--result-file")
+            .map(|pair| PathBuf::from(&pair[1]));
+        login_webview::run_login_process(result_file);
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--youtube") {
+        let url = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("https://www.youtube.com");
+        let title = args
+            .windows(2)
+            .find(|pair| pair[0] == "--title")
+            .map(|pair| pair[1].as_str())
+            .unwrap_or("YouTube Player (WebView2)");
+        login_webview::run_youtube_process(url, title);
+        return Ok(());
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--music") {
+        let vid = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let vol = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(50);
+        let auto_loop = args.get(pos + 3).map(|s| s == "1").unwrap_or(true);
+        if !vid.is_empty() {
+            music_player::run_music_process(vid, vol, auto_loop);
+        }
+        return Ok(());
+    }
+
+    let mutex = SingletonMutex::acquire();
+    let has_license = license::check_saved_license(&load_config().encrypted_license).is_some();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(if has_license { [1180.0, 740.0] } else { [1096.0, 457.0] })
+        .with_min_inner_size(if has_license { [940.0, 620.0] } else { [1096.0, 457.0] })
+        .with_decorations(has_license)
+        .with_resizable(has_license);
+    if let Some((rgba, width, height)) = load_tanka_logo_rgba() {
+        viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
+            rgba,
+            width,
+            height,
+        }));
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Tanka",
+        options,
+        Box::new(|cc| Ok(Box::new(LauncherApp::new(cc, mutex)))),
+    )
+}
+
+fn load_tanka_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    const LOGO_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/TankaAnimated.gif"));
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(LOGO_BYTES)).ok()?;
+    let img = decoder.into_frames().next()?.ok()?.into_buffer();
+    let side = img.width().min(img.height());
+    let x0 = (img.width() - side) / 2;
+    let y0 = (img.height() - side) / 2;
+    let mut rgba = image::imageops::crop_imm(&img, x0, y0, side, side).to_image();
+    let (w, h) = rgba.dimensions();
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let r = cx.min(cy) - 2.0;
+    let r2 = r * r;
+    for (x, y, px) in rgba.enumerate_pixels_mut() {
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        if dx * dx + dy * dy > r2 {
+            px[3] = 0;
+        }
+    }
+    Some((rgba.into_raw(), w, h))
+}
+
+fn load_tanka_logo_frames() -> Vec<(egui::ColorImage, Duration)> {
+    const LOGO_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/TankaAnimated.gif"));
+    use image::AnimationDecoder;
+    let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(LOGO_BYTES)) else { return Vec::new() };
+    decoder.into_frames().filter_map(Result::ok).map(|frame| {
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let delay = Duration::from_millis((numer / denom.max(1)).max(30) as u64);
+        let rgba = frame.into_buffer();
+        let side = rgba.width().min(rgba.height());
+        let x0 = (rgba.width() - side) / 2;
+        let y0 = (rgba.height() - side) / 2;
+        let mut rgba = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+        let cx = side as f32 / 2.0;
+        let cy = side as f32 / 2.0;
+        let radius2 = (cx - 1.0) * (cy - 1.0);
+        for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            if dx * dx + dy * dy > radius2 { pixel[3] = 0; }
+        }
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        (egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), delay)
+    }).collect()
+}
+
+fn setup_vietnamese_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let font_paths = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+
+    for path in font_paths {
+        if let Ok(font_data) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "vietnamese_font".to_owned(),
+                egui::FontData::from_owned(font_data),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "vietnamese_font".to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("vietnamese_font".to_owned());
+            }
+            break;
+        }
+    }
+
+    // Make sure the requested maple-leaf ornament has a glyph on Windows.
+    if let Ok(font_data) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+        fonts.font_data.insert(
+            "emoji_font".to_owned(),
+            egui::FontData::from_owned(font_data),
+        );
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.push("emoji_font".to_owned());
+        }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            family.push("emoji_font".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn local_hour() -> u16 {
+    unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour
+}

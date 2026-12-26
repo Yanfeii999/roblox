@@ -1,0 +1,12 @@
+BUILD APP TANKA
+
+1. Mo thu muc nay trong File Explorer.
+2. Bam vao thanh dia chi, go: cmd  roi Enter.
+3. Go lenh: cargo build --release
+4. Cho build xong. File app moi o: target\release\tanka.exe
+5. Mo app, bam Lay chia khoa, qua Linkvertise nhan key free 24 gio, dan key vao kich hoat.
+6. Neu build loi: chup man hinh loi gui Muse sua ngay.
+
+Link quan tri (dang nhap Gmail): https://tanka-key-yanfeii-9999.vercel.app/admin
+Link reset HWID cho khach: https://tanka-key-yanfeii-9999.vercel.app/reset
+Link Get Key free: https://link-hub.net/11292777/nAv9ObUKoVwc
